@@ -1,0 +1,10 @@
+id: mercury-main
+name: mercury main checks
+on:
+  events:
+    - push
+  branches:
+    - main
+jobs:
+  mercury-test:
+    job_file: test.yaml

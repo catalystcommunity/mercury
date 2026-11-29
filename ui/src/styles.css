@@ -1,0 +1,250 @@
+/* Mercury shell. Colors and sizes come from the Zest tokens. General
+   element rules go in the zest layer, so they do not win over the light
+   DOM parts of the controls. */
+@layer zest {
+  html {
+    color-scheme: light dark;
+  }
+  body {
+    margin: 0;
+    font-family: var(--zest-font-family);
+    font-size: var(--zest-font-size);
+    line-height: var(--zest-line-height);
+    background: var(--zest-color-window);
+    color: var(--zest-color-window-text);
+  }
+  h1 {
+    font-size: 1.5em;
+    margin: 0 0 var(--zest-gap-related);
+  }
+  h2 {
+    font-size: 1.1em;
+    margin: 0 0 var(--zest-gap-related);
+  }
+  a {
+    color: var(--zest-color-highlight);
+  }
+  code,
+  pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9em;
+  }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+  }
+  th,
+  td {
+    text-align: left;
+    padding: 0.4em 0.6em;
+    border-bottom: var(--zest-border-width) solid var(--zest-color-border);
+    vertical-align: top;
+    overflow-wrap: break-word;
+  }
+  th {
+    font-weight: 600;
+    white-space: nowrap;
+  }
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--zest-gap-unrelated);
+  padding: 0.5em var(--zest-margin-window);
+  border-bottom: var(--zest-border-width) solid var(--zest-color-border);
+  background: var(--zest-color-face);
+  color: var(--zest-color-face-text);
+}
+.brand {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.top nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--zest-gap-related);
+  flex: 1;
+}
+.top nav a {
+  text-decoration: none;
+  padding: 0.3em 0.6em;
+  border-radius: var(--zest-control-radius);
+  color: inherit;
+}
+.top nav a[aria-current="page"] {
+  background: var(--zest-color-highlight);
+  color: var(--zest-color-highlight-text);
+}
+.sign-out {
+  display: flex;
+  align-items: center;
+  gap: var(--zest-gap-related);
+}
+.who {
+  color: var(--zest-color-secondary-text);
+}
+
+main {
+  max-width: 72em;
+  margin: 0 auto;
+  padding: var(--zest-margin-window);
+}
+main:focus {
+  outline: none;
+}
+
+.card {
+  border: var(--zest-border-width) solid var(--zest-color-border);
+  border-radius: var(--zest-control-radius);
+  padding: var(--zest-gap-unrelated);
+  margin-block: var(--zest-gap-unrelated);
+  display: flex;
+  flex-direction: column;
+  gap: var(--zest-gap-related);
+  overflow-x: auto;
+}
+.card.narrow {
+  max-width: 28em;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14em, 1fr));
+  gap: var(--zest-gap-related);
+}
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--zest-gap-related);
+}
+td.actions {
+  flex-wrap: nowrap;
+}
+.row,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--zest-gap-related);
+  align-items: center;
+}
+.filters {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: end;
+}
+.filters > * {
+  flex: 1 1 12em;
+  min-width: 0;
+}
+.setting {
+  display: flex;
+  gap: var(--zest-gap-related);
+  align-items: end;
+}
+.setting text-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25em var(--zest-gap-unrelated);
+  margin: 0;
+}
+.facts dt {
+  font-weight: 600;
+}
+.facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.muted {
+  color: var(--zest-color-secondary-text);
+}
+.error-text {
+  color: var(--zest-color-invalid);
+}
+
+.button-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--zest-control-height);
+  padding-inline: var(--zest-control-padding-inline);
+  border: var(--zest-border-width) solid var(--zest-color-border);
+  border-radius: var(--zest-control-radius);
+  background: var(--zest-color-face);
+  color: var(--zest-color-face-text);
+  text-decoration: none;
+}
+.button-link:focus-visible {
+  outline: var(--zest-focus-width) solid var(--zest-color-focus);
+  outline-offset: var(--zest-focus-offset);
+}
+button.link {
+  border: 0;
+  background: none;
+  color: var(--zest-color-highlight);
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+}
+
+.notices {
+  max-width: 72em;
+  margin: 0 auto;
+  padding-inline: var(--zest-margin-window);
+}
+.notice {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--zest-gap-related);
+  margin-top: var(--zest-gap-related);
+  padding: 0.6em 0.8em;
+  border-radius: var(--zest-control-radius);
+  border: var(--zest-border-width) solid var(--zest-color-border);
+}
+.notice.error {
+  border-color: var(--zest-color-invalid);
+}
+.notice-close {
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 1.2em;
+  cursor: pointer;
+}
+
+.checks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.checks .ok .mark {
+  color: #2da44e;
+}
+.checks .missing .mark {
+  color: var(--zest-color-invalid);
+}
+
+tr.disabled td {
+  color: var(--zest-color-disabled-text);
+}
+table.audit pre {
+  max-width: 40em;
+  max-height: 24em;
+  overflow: auto;
+  margin: 0.4em 0 0;
+}
+.audit .stage-failed td:nth-child(2),
+.audit .stage-rejected td:nth-child(2) {
+  color: var(--zest-color-invalid);
+  font-weight: 600;
+}

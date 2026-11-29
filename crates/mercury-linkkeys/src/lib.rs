@@ -1,0 +1,535 @@
+//! LinkKeys login for Mercury, as a regular relying party.
+//!
+//! Mercury holds no RP keys. It calls the `Rp` service of a LinkKeys server
+//! with the RP function (an in-cluster Service) over CSIL-RPC on TCP with
+//! TLS pinned to the server's key fingerprints. The API key goes in the
+//! envelope `auth` field. The key belongs to an *application account*
+//! (`linkkeys user create mercury "Mercury" --application-id mercury`); the
+//! RP takes the application from that account.
+//!
+//! Do not use `linkkeys_rpc_client::send_request`: it refuses private
+//! addresses, and the RP server is usually in the cluster.
+//!
+//! All calls here block. From async code, call them in
+//! `tokio::task::spawn_blocking`.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::Duration;
+
+use csilgen_transport::carrier::StreamCarrier;
+use csilgen_transport::rpc::RpcClient;
+use liblinkkeys::generated::types as lk;
+use liblinkkeys::generated::{
+    decode_rp_decrypt_response, decode_rp_error, decode_rp_sign_response,
+    decode_rp_verify_response, encode_rp_decrypt_request, encode_rp_sign_request,
+    encode_rp_verify_request,
+};
+
+pub use liblinkkeys::identity_input::{parse_identity_input, IdentityInput};
+
+const MAX_FRAME: usize = 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoginError {
+    #[error("LinkKeys login is not configured: {0}")]
+    NotConfigured(&'static str),
+    #[error("LinkKeys RP is not reachable: {0}")]
+    Unavailable(String),
+    #[error("LinkKeys RP refused the request: {0}")]
+    Refused(String),
+    #[error("the sign-in is not valid: {0}")]
+    Invalid(&'static str),
+    #[error("protocol: {0}")]
+    Protocol(String),
+}
+
+/// Connection settings. All but the API key come from the settings table.
+#[derive(Debug, Clone)]
+pub struct RpConfig {
+    /// `host:port` of the RP CSIL-RPC listener.
+    pub address: String,
+    /// SHA-256 fingerprints of the RP server's raw Ed25519 TLS key.
+    pub fingerprints: Vec<String>,
+    /// The RP domain: the audience of each assertion.
+    pub rp_domain: String,
+    /// The application ID of the RP account. The verified assertion must
+    /// name it.
+    pub application_id: String,
+    pub api_key: String,
+}
+
+/// The seam between the login flow and the network, so tests can fake
+/// the RP.
+pub trait RpCaller: Send + Sync {
+    /// Call `Rp/<op>`. Returns the reply variant and payload.
+    fn call(&self, op: &str, payload: Vec<u8>) -> Result<(Option<String>, Vec<u8>), LoginError>;
+}
+
+pub struct TcpRpCaller {
+    address: String,
+    api_key: String,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl TcpRpCaller {
+    pub fn new(cfg: &RpConfig) -> Result<Self, LoginError> {
+        if cfg.address.is_empty() {
+            return Err(LoginError::NotConfigured("setting linkkeys.rp_address"));
+        }
+        if cfg.fingerprints.is_empty() {
+            return Err(LoginError::NotConfigured(
+                "setting linkkeys.rp_fingerprints",
+            ));
+        }
+        if cfg.api_key.is_empty() {
+            return Err(LoginError::NotConfigured(
+                "SECRET_MERCURY__LINKKEYS_API_KEY",
+            ));
+        }
+        let tls = linkkeys_rpc_client::tls::client_config(cfg.fingerprints.clone(), None)
+            .map_err(|e| LoginError::Protocol(format!("rp tls config: {e}")))?;
+        Ok(Self {
+            address: cfg.address.clone(),
+            api_key: cfg.api_key.clone(),
+            tls,
+        })
+    }
+
+    fn connect(&self) -> Result<TcpStream, LoginError> {
+        let addr = self
+            .address
+            .to_socket_addrs()
+            .map_err(|e| LoginError::Unavailable(format!("resolve {}: {e}", self.address)))?
+            .next()
+            .ok_or_else(|| LoginError::Unavailable("RP address resolves to nothing".into()))?;
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+            .map_err(|e| LoginError::Unavailable(format!("connect: {e}")))?;
+        stream.set_read_timeout(Some(Duration::from_secs(20))).ok();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+        Ok(stream)
+    }
+}
+
+/// Keeps the carrier's type parameter local to this module.
+struct Pinned(rustls::StreamOwned<rustls::ClientConnection, TcpStream>);
+
+impl Read for Pinned {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for Pinned {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl RpCaller for TcpRpCaller {
+    fn call(&self, op: &str, payload: Vec<u8>) -> Result<(Option<String>, Vec<u8>), LoginError> {
+        let host = linkkeys_rpc_client::extract_hostname(&self.address).to_string();
+        let name = rustls::pki_types::ServerName::try_from(host)
+            .map_err(|e| LoginError::Protocol(format!("rp server name: {e}")))?;
+        let conn = rustls::ClientConnection::new(Arc::clone(&self.tls), name)
+            .map_err(|e| LoginError::Protocol(format!("rp tls: {e}")))?;
+        let stream = rustls::StreamOwned::new(conn, self.connect()?);
+        let carrier = StreamCarrier::with_max_frame(Pinned(stream), MAX_FRAME)
+            .map_err(|e| LoginError::Protocol(format!("rp carrier: {e}")))?;
+        let mut client = RpcClient::new(carrier, false);
+        let reply = client
+            .call("Rp", op, payload, Some(self.api_key.clone()))
+            .map_err(|e| LoginError::Unavailable(format!("Rp/{op}: {e}")))?;
+        Ok((reply.variant, reply.payload))
+    }
+}
+
+/// The RP operations that a login needs.
+pub struct Rp<'a> {
+    pub caller: &'a dyn RpCaller,
+}
+
+impl Rp<'_> {
+    fn call(&self, op: &str, payload: Vec<u8>) -> Result<Vec<u8>, LoginError> {
+        let (variant, bytes) = self.caller.call(op, payload)?;
+        match variant.as_deref() {
+            Some("RpError") => {
+                let e = decode_rp_error(&bytes)
+                    .map_err(|e| LoginError::Protocol(format!("RpError decode: {e:?}")))?;
+                Err(LoginError::Refused(format!(
+                    "{}: {}",
+                    e.code.as_str(),
+                    e.message
+                )))
+            }
+            Some(v) if v.ends_with("Error") => Err(LoginError::Refused(v.to_string())),
+            _ => Ok(bytes),
+        }
+    }
+
+    pub fn sign_request(&self, callback_url: &str, nonce: &str) -> Result<String, LoginError> {
+        // Mercury needs only the identity (domain and user ID) and the
+        // display name in the assertion, so it asks for no claims and does
+        // not call userinfo-fetch.
+        let req = lk::RpSignRequest {
+            callback_url: callback_url.to_string(),
+            nonce: nonce.to_string(),
+            requested_claims: None,
+            authentication_requirements: None,
+            flow_context: None,
+        };
+        let payload =
+            encode_rp_sign_request(&req).map_err(|e| LoginError::Protocol(format!("{e:?}")))?;
+        let bytes = self.call("sign-request", payload)?;
+        Ok(decode_rp_sign_response(&bytes)
+            .map_err(|e| LoginError::Protocol(format!("sign-request decode: {e:?}")))?
+            .signed_request)
+    }
+
+    pub fn decrypt_token(&self, encrypted_token: &str) -> Result<String, LoginError> {
+        let req = lk::RpDecryptRequest {
+            encrypted_token: encrypted_token.to_string(),
+        };
+        let payload =
+            encode_rp_decrypt_request(&req).map_err(|e| LoginError::Protocol(format!("{e:?}")))?;
+        let bytes = self.call("decrypt-token", payload)?;
+        Ok(decode_rp_decrypt_response(&bytes)
+            .map_err(|e| LoginError::Protocol(format!("decrypt-token decode: {e:?}")))?
+            .signed_assertion)
+    }
+
+    pub fn verify_assertion(
+        &self,
+        signed_assertion: &str,
+        expected_domain: &str,
+    ) -> Result<lk::RpVerifyResponse, LoginError> {
+        let req = lk::RpVerifyRequest {
+            signed_assertion: signed_assertion.to_string(),
+            expected_domain: expected_domain.to_string(),
+        };
+        let payload =
+            encode_rp_verify_request(&req).map_err(|e| LoginError::Protocol(format!("{e:?}")))?;
+        let bytes = self.call("verify-assertion", payload)?;
+        decode_rp_verify_response(&bytes)
+            .map_err(|e| LoginError::Protocol(format!("verify-assertion decode: {e:?}")))
+    }
+}
+
+/// A completed, verified login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedLogin {
+    pub domain: String,
+    pub user_id: String,
+    pub display_name: Option<String>,
+}
+
+/// Finish a login: decrypt the token, have the RP verify the assertion
+/// against the keys of `expected_domain`, then check the fields that the
+/// RP does not check.
+pub fn complete_login(
+    rp: &Rp<'_>,
+    cfg: &RpConfig,
+    encrypted_token: &str,
+    expected_domain: &str,
+    nonce: &str,
+) -> Result<VerifiedLogin, LoginError> {
+    let signed = rp.decrypt_token(encrypted_token)?;
+    let verified = rp.verify_assertion(&signed, expected_domain)?;
+    if !verified.verified {
+        return Err(LoginError::Invalid("the RP did not verify the assertion"));
+    }
+    check_assertion(
+        &verified.assertion,
+        expected_domain,
+        cfg,
+        nonce,
+        time::OffsetDateTime::now_utc(),
+    )?;
+    Ok(VerifiedLogin {
+        domain: verified.assertion.domain.to_ascii_lowercase(),
+        user_id: verified.assertion.user_id,
+        display_name: verified.assertion.display_name,
+    })
+}
+
+/// Checks that Mercury makes itself: `verify_assertion` checks only the
+/// signature, the key validity, and the expiry.
+pub fn check_assertion(
+    a: &lk::IdentityAssertion,
+    expected_domain: &str,
+    cfg: &RpConfig,
+    nonce: &str,
+    now: time::OffsetDateTime,
+) -> Result<(), LoginError> {
+    if !a.domain.eq_ignore_ascii_case(expected_domain) {
+        return Err(LoginError::Invalid(
+            "assertion domain does not match the login request",
+        ));
+    }
+    if !a.audience.eq_ignore_ascii_case(cfg.rp_domain.trim()) {
+        return Err(LoginError::Invalid("assertion audience is not this RP"));
+    }
+    if a.application.application_id != cfg.application_id {
+        return Err(LoginError::Invalid("assertion application is not Mercury"));
+    }
+    if a.nonce != nonce {
+        return Err(LoginError::Invalid("assertion nonce does not match"));
+    }
+    if a.issued_at > now + time::Duration::minutes(5) {
+        return Err(LoginError::Invalid("assertion is issued in the future"));
+    }
+    if a.expires_at < now || a.expires_at < a.issued_at {
+        return Err(LoginError::Invalid("assertion has expired"));
+    }
+    if a.user_id.is_empty() {
+        return Err(LoginError::Invalid("assertion has no user ID"));
+    }
+    Ok(())
+}
+
+/// The browser base of a LinkKeys domain, from `_linkkeys_apis.<domain>`
+/// (`https=` has no scheme and can carry a path). Falls back to
+/// `https://<domain>`. Blocks for up to 5 s.
+pub fn browser_base(domain: &str) -> String {
+    match resolve_apis_https(domain) {
+        Some(base) => {
+            let base = base.trim_end_matches('/');
+            if base.starts_with("https://") {
+                base.to_string()
+            } else {
+                format!("https://{base}")
+            }
+        }
+        None => format!("https://{domain}"),
+    }
+}
+
+/// The async resolver runs on its own thread with a private runtime, so
+/// this is safe from inside a tokio runtime (a nested `block_on` on a
+/// worker thread panics).
+fn resolve_apis_https(domain: &str) -> Option<String> {
+    let name = format!("{}.", liblinkkeys::dns::linkkeys_apis_dns_name(domain));
+    std::thread::Builder::new()
+        .name("dns-txt".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            rt.block_on(async move {
+                let resolver = hickory_resolver::TokioResolver::builder_tokio()
+                    .ok()?
+                    .build()
+                    .ok()?;
+                let lookup = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    resolver.lookup(name, hickory_resolver::proto::rr::RecordType::TXT),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                for record in lookup.answers() {
+                    if let hickory_resolver::proto::rr::RData::TXT(txt) = &record.data {
+                        let joined: String = txt
+                            .txt_data
+                            .iter()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .collect();
+                        if let Ok(rec) = liblinkkeys::dns::parse_linkkeys_apis_txt(&joined) {
+                            if let Some(https) = rec.https_base {
+                                return Some(https);
+                            }
+                        }
+                    }
+                }
+                None
+            })
+        })
+        .ok()?
+        .join()
+        .ok()
+        .flatten()
+}
+
+/// The IDP authorize URL that the browser goes to. The IDP reads only
+/// `signed_request` and `username`.
+pub fn authorize_url(base: &str, signed_request: &str, username: Option<&str>) -> String {
+    let mut url = format!(
+        "{}/auth/authorize?signed_request={}",
+        base.trim_end_matches('/'),
+        urlencode(signed_request)
+    );
+    if let Some(u) = username {
+        url.push_str(&format!("&username={}", urlencode(u)));
+    }
+    url
+}
+
+pub fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use liblinkkeys::generated::{
+        encode_rp_decrypt_response, encode_rp_error, encode_rp_verify_response,
+    };
+    use std::sync::Mutex;
+
+    fn cfg() -> RpConfig {
+        RpConfig {
+            address: "rp:4987".into(),
+            fingerprints: vec!["x".into()],
+            rp_domain: "rp.example".into(),
+            application_id: "mercury".into(),
+            api_key: "k".into(),
+        }
+    }
+
+    fn assertion(nonce: &str) -> lk::IdentityAssertion {
+        let now = time::OffsetDateTime::now_utc();
+        lk::IdentityAssertion {
+            user_id: "u-1".into(),
+            domain: "Example.com".into(),
+            audience: "rp.example".into(),
+            application: lk::ApplicationRef {
+                subject_user_id: "acct".into(),
+                subject_domain: "rp.example".into(),
+                application_id: "mercury".into(),
+            },
+            nonce: nonce.into(),
+            issued_at: now,
+            expires_at: now + time::Duration::minutes(4),
+            authorized_claims: vec![],
+            display_name: Some("Alice".into()),
+        }
+    }
+
+    #[test]
+    fn assertion_checks() {
+        let now = time::OffsetDateTime::now_utc();
+        let c = cfg();
+        assert!(check_assertion(&assertion("n"), "example.com", &c, "n", now).is_ok());
+        assert!(check_assertion(&assertion("n"), "other.com", &c, "n", now).is_err());
+        assert!(check_assertion(&assertion("n"), "example.com", &c, "m", now).is_err());
+        let mut a = assertion("n");
+        a.application.application_id = "other".into();
+        assert!(check_assertion(&a, "example.com", &c, "n", now).is_err());
+        let mut a = assertion("n");
+        a.audience = "evil.example".into();
+        assert!(check_assertion(&a, "example.com", &c, "n", now).is_err());
+        let mut a = assertion("n");
+        a.expires_at = now - time::Duration::minutes(1);
+        assert!(check_assertion(&a, "example.com", &c, "n", now).is_err());
+    }
+
+    /// A fake RP that answers decrypt and verify, and records the ops.
+    struct Fake {
+        verified: bool,
+        error: bool,
+        ops: Mutex<Vec<String>>,
+    }
+
+    impl RpCaller for Fake {
+        fn call(
+            &self,
+            op: &str,
+            _payload: Vec<u8>,
+        ) -> Result<(Option<String>, Vec<u8>), LoginError> {
+            self.ops.lock().unwrap().push(op.to_string());
+            if self.error {
+                let e = lk::RpError {
+                    code: lk::RpErrorCode::ApplicationMismatch,
+                    message: "nope".into(),
+                };
+                return Ok((Some("RpError".into()), encode_rp_error(&e).unwrap()));
+            }
+            match op {
+                "decrypt-token" => Ok((
+                    Some("RpDecryptResponse".into()),
+                    encode_rp_decrypt_response(&lk::RpDecryptResponse {
+                        signed_assertion: "sa".into(),
+                    })
+                    .unwrap(),
+                )),
+                "verify-assertion" => Ok((
+                    Some("RpVerifyResponse".into()),
+                    encode_rp_verify_response(&lk::RpVerifyResponse {
+                        assertion: assertion("n"),
+                        verified: self.verified,
+                    })
+                    .unwrap(),
+                )),
+                other => panic!("unexpected op {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn complete_login_through_fake_rp() {
+        let fake = Fake {
+            verified: true,
+            error: false,
+            ops: Mutex::new(vec![]),
+        };
+        let rp = Rp { caller: &fake };
+        let v = complete_login(&rp, &cfg(), "tok", "example.com", "n").unwrap();
+        assert_eq!(v.domain, "example.com");
+        assert_eq!(v.user_id, "u-1");
+        assert_eq!(
+            *fake.ops.lock().unwrap(),
+            vec!["decrypt-token", "verify-assertion"]
+        );
+
+        let unverified = Fake {
+            verified: false,
+            error: false,
+            ops: Mutex::new(vec![]),
+        };
+        assert!(complete_login(
+            &Rp {
+                caller: &unverified
+            },
+            &cfg(),
+            "tok",
+            "example.com",
+            "n"
+        )
+        .is_err());
+
+        let refused = Fake {
+            verified: true,
+            error: true,
+            ops: Mutex::new(vec![]),
+        };
+        let err = complete_login(&Rp { caller: &refused }, &cfg(), "tok", "example.com", "n")
+            .unwrap_err();
+        assert!(matches!(err, LoginError::Refused(_)), "{err}");
+    }
+
+    #[test]
+    fn authorize_url_shape() {
+        assert_eq!(
+            authorize_url("https://idp.example/x/", "a b", Some("alice")),
+            "https://idp.example/x/auth/authorize?signed_request=a%20b&username=alice"
+        );
+        assert_eq!(
+            authorize_url("https://idp.example", "s", None),
+            "https://idp.example/auth/authorize?signed_request=s"
+        );
+    }
+}

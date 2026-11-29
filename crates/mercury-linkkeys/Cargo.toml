@@ -1,0 +1,19 @@
+[package]
+name = "mercury-linkkeys"
+description = "LinkKeys regular-RP login client (CSIL-RPC over pinned TLS)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+liblinkkeys.workspace = true
+linkkeys-rpc-client.workspace = true
+csilgen-transport.workspace = true
+rustls.workspace = true
+hickory-resolver.workspace = true
+tokio.workspace = true
+time.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,471 @@
+//! Tests through the HTTP router, with a fake connector and a fake OAuth
+//! provider. No network leaves the host.
+
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use hmac::{Hmac, Mac};
+use mercury_core::{
+    Address, Connector, ConnectorError, ExternalAccount, LinkKeysIdentity, Message, Target,
+};
+use mercury_store::audit::AuditLog;
+use mercury_store::{NewRule, Store};
+use serde_json::{json, Value};
+use sha2::Sha256;
+use tower::ServiceExt;
+
+use crate::config::Secrets;
+use crate::state::AppRef;
+
+#[derive(Default)]
+struct FakeConnector {
+    sent: Mutex<Vec<(Address, Message)>>,
+}
+
+#[async_trait::async_trait]
+impl Connector for FakeConnector {
+    fn key(&self) -> &str {
+        "discord"
+    }
+    fn supports_dm(&self) -> bool {
+        true
+    }
+    async fn send(&self, address: &Address, message: &Message) -> Result<(), ConnectorError> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push((address.clone(), message.clone()));
+        Ok(())
+    }
+}
+
+struct Harness {
+    app: AppRef,
+    router: Router,
+    rx: tokio::sync::mpsc::Receiver<mercury_core::Event>,
+    fake: Arc<FakeConnector>,
+    _dir: tempfile::TempDir,
+}
+
+const WEBHOOK_SECRET: &str = "webhook-secret";
+
+fn harness(endpoints: crate::oauth::Endpoints) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("m.db")).unwrap();
+    store
+        .set_setting("public_url", "http://mercury.test")
+        .unwrap();
+    let audit = AuditLog::open(&dir.path().join("audit")).unwrap();
+    let fake = Arc::new(FakeConnector::default());
+    let secrets = Secrets {
+        github_webhook_secret: Some(WEBHOOK_SECRET.into()),
+        github_client_secret: Some("gh-client-secret".into()),
+        token_key: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+        ..Default::default()
+    };
+    let (app, rx) = crate::build_app(
+        store,
+        audit,
+        secrets,
+        vec![fake.clone() as Arc<dyn Connector>],
+        reqwest::Client::new(),
+        endpoints,
+    )
+    .unwrap();
+    let router = crate::web::router(app.clone(), None);
+    Harness {
+        app,
+        router,
+        rx,
+        fake,
+        _dir: dir,
+    }
+}
+
+fn sign(body: &[u8]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+async fn call(router: &Router, req: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, v)
+}
+
+fn hook(body: &str, sig: Option<String>, delivery: &str) -> Request<Body> {
+    let mut b = Request::post("/hooks/github")
+        .header("x-github-event", "pull_request")
+        .header("x-github-delivery", delivery)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(s) = sig {
+        b = b.header("x-hub-signature-256", s);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+fn login(app: &AppRef, user: &str, admin: bool) -> (String, String) {
+    let p = app
+        .store
+        .upsert_principal(
+            &LinkKeysIdentity {
+                domain: "example.org".into(),
+                user_id: user.into(),
+            },
+            Some(user),
+        )
+        .unwrap();
+    if admin {
+        app.store.set_admin(&p.id, true).unwrap();
+    }
+    let tok = app
+        .store
+        .create_session(&p.id, time::Duration::hours(1))
+        .unwrap();
+    (p.id, format!("{}={tok}", crate::web::SESSION_COOKIE))
+}
+
+const PR_BODY: &str = r#"{
+  "action": "review_requested",
+  "pull_request": {"number": 3, "title": "Router", "html_url": "https://github.com/catalystcommunity/mercury/pull/3",
+    "user": {"id": 1, "login": "alice"}, "requested_reviewers": [{"id": 2, "login": "bob"}], "assignees": []},
+  "requested_reviewer": {"id": 2, "login": "bob"},
+  "repository": {"full_name": "catalystcommunity/mercury"},
+  "sender": {"id": 1, "login": "alice"}
+}"#;
+
+#[tokio::test]
+async fn webhook_to_channel_and_dm() {
+    let mut h = harness(Default::default());
+    // bob: GitHub 2 and Discord 222, both linked to one principal.
+    let (bob, _) = login(&h.app, "bob", false);
+    for (provider, id) in [("github", "2"), ("discord", "222")] {
+        h.app
+            .store
+            .link_account(
+                &bob,
+                &ExternalAccount {
+                    provider: provider.into(),
+                    external_id: id.into(),
+                },
+                Some("bob"),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    h.app
+        .store
+        .add_rule(&NewRule {
+            name: "prs".into(),
+            enabled: true,
+            source: "github".into(),
+            event_pattern: "pull_request.*".into(),
+            scope_pattern: "catalystcommunity/*".into(),
+            target: Target::Channel {
+                connector: "discord".into(),
+                channel_id: "chan-1".into(),
+            },
+        })
+        .unwrap();
+    h.app
+        .store
+        .add_rule(&NewRule {
+            name: "review dms".into(),
+            enabled: true,
+            source: "github".into(),
+            event_pattern: "pull_request.review_requested".into(),
+            scope_pattern: "*".into(),
+            target: Target::Participants {
+                roles: vec!["requested_reviewer".into()],
+            },
+        })
+        .unwrap();
+
+    // Unsigned and wrongly signed deliveries are refused and audited.
+    let (s, _, _) = call(&h.router, hook(PR_BODY, None, "d0")).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = call(&h.router, hook(PR_BODY, Some(sign(b"other")), "d0")).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, _, v) = call(
+        &h.router,
+        hook(PR_BODY, Some(sign(PR_BODY.as_bytes())), "d1"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let (s, _, v) = call(
+        &h.router,
+        hook(PR_BODY, Some(sign(PR_BODY.as_bytes())), "d1"),
+    )
+    .await;
+    assert_eq!(
+        (s, v["status"].as_str()),
+        (StatusCode::OK, Some("duplicate"))
+    );
+
+    let event = h.rx.try_recv().expect("one event queued");
+    assert!(h.rx.try_recv().is_err(), "duplicate was not queued");
+    crate::dispatch::process(&h.app, &event).await;
+
+    let sent = h.fake.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(
+        sent[0].0,
+        Address::Channel {
+            channel_id: "chan-1".into()
+        }
+    );
+    assert_eq!(
+        sent[1].0,
+        Address::User {
+            user_id: "222".into(),
+            principal_id: bob.clone()
+        }
+    );
+    assert!(sent[0].1.title.contains("#3"));
+
+    let stages: Vec<String> = h
+        .app
+        .audit
+        .read_day(mercury_store::now().date(), |_| true, 100)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .map(|r| r.stage)
+        .collect();
+    assert_eq!(
+        stages,
+        vec![
+            "rejected",
+            "rejected",
+            "received",
+            "duplicate",
+            "routed",
+            "delivered",
+            "delivered"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn api_auth_admin_and_csrf() {
+    let h = harness(Default::default());
+    let (_, user) = login(&h.app, "u", false);
+    let (_, admin) = login(&h.app, "a", true);
+
+    let get = |path: &str, cookie: Option<&str>| {
+        let mut b = Request::get(path);
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, c);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    assert_eq!(
+        call(&h.router, get("/api/me", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (s, _, me) = call(&h.router, get("/api/me", Some(&user))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me["principal"]["identity"]["domain"], "example.org");
+    assert_eq!(
+        call(&h.router, get("/api/admin/audit", Some(&user)))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&h.router, get("/api/admin/audit", Some(&admin)))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let rule = json!({"name": "all", "target": {"type": "channel", "connector": "discord", "channel_id": "1"}});
+    let post = |csrf: bool| {
+        let mut b = Request::post("/api/admin/rules")
+            .header(header::COOKIE, &admin)
+            .header(header::CONTENT_TYPE, "application/json");
+        if csrf {
+            b = b.header(crate::web::CSRF_HEADER, "1");
+        }
+        b.body(Body::from(rule.to_string())).unwrap()
+    };
+    assert_eq!(call(&h.router, post(false)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&h.router, post(true)).await.0, StatusCode::CREATED);
+
+    let bad = Request::put("/api/admin/settings")
+        .header(header::COOKIE, &admin)
+        .header(crate::web::CSRF_HEADER, "1")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"key": "discord.bot_token", "value": "x"}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        call(&h.router, bad).await.0,
+        StatusCode::BAD_REQUEST,
+        "secrets are not settings"
+    );
+}
+
+/// A fake GitHub OAuth provider on a loopback port.
+async fn fake_github() -> String {
+    use axum::routing::{get, post};
+    let r = Router::new()
+        .route(
+            "/token",
+            post(|body: String| async move {
+                assert!(body.contains("code=good-code"), "{body}");
+                assert!(body.contains("client_secret=gh-client-secret"), "{body}");
+                axum::Json(
+                    json!({"access_token": "gho_x", "scope": "read:user", "token_type": "bearer"}),
+                )
+            }),
+        )
+        .route(
+            "/user",
+            get(|h: axum::http::HeaderMap| async move {
+                assert_eq!(h.get("authorization").unwrap(), "Bearer gho_x");
+                axum::Json(json!({"id": 4242, "login": "octo"}))
+            }),
+        );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn oauth_link_flow() {
+    let base = fake_github().await;
+    let endpoints = crate::oauth::Endpoints {
+        github_authorize: format!("{base}/authorize"),
+        github_token: format!("{base}/token"),
+        github_user: format!("{base}/user"),
+        ..Default::default()
+    };
+    let h = harness(endpoints);
+    h.app
+        .store
+        .set_setting("github.client_id", "gh-client")
+        .unwrap();
+    let (pid, session) = login(&h.app, "u", false);
+
+    // Not signed in: no link.
+    let (s, hd, _) = call(
+        &h.router,
+        Request::get("/auth/link/github/start")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(hd[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .starts_with("/?error="));
+
+    let (s, hd, _) = call(
+        &h.router,
+        Request::get("/auth/link/github/start")
+            .header(header::COOKIE, &session)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let loc = hd[header::LOCATION].to_str().unwrap().to_string();
+    assert!(loc.starts_with(&format!("{base}/authorize?")), "{loc}");
+    assert!(loc.contains("client_id=gh-client"));
+    let state = loc
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    let flow_cookie = hd[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // A callback from another browser (no flow cookie) fails, and burns
+    // the state.
+    let (_, hd, _) = call(
+        &h.router,
+        Request::get(format!(
+            "/auth/link/github/callback?state={state}&code=good-code"
+        ))
+        .header(header::COOKIE, &session)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert!(hd[header::LOCATION].to_str().unwrap().contains("error="));
+
+    // Start again and finish in the same browser.
+    let (_, hd, _) = call(
+        &h.router,
+        Request::get("/auth/link/github/start")
+            .header(header::COOKIE, &session)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let loc = hd[header::LOCATION].to_str().unwrap().to_string();
+    let state = loc
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    let flow_cookie2 = hd[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert_ne!(flow_cookie, flow_cookie2);
+    let (_, hd, _) = call(
+        &h.router,
+        Request::get(format!(
+            "/auth/link/github/callback?state={state}&code=good-code"
+        ))
+        .header(header::COOKIE, format!("{session}; {flow_cookie2}"))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    let loc = hd[header::LOCATION].to_str().unwrap();
+    assert!(loc.starts_with("/?notice="), "{loc}");
+
+    let accounts = h.app.store.linked_accounts(&pid).unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].external_id, "4242");
+    assert_eq!(accounts[0].username.as_deref(), Some("octo"));
+    let sealed = accounts[0].sealed_tokens.as_ref().expect("token sealed");
+    let plain = h
+        .app
+        .sealer
+        .as_ref()
+        .unwrap()
+        .open(sealed, &format!("github:{pid}"))
+        .unwrap();
+    assert!(String::from_utf8(plain).unwrap().contains("gho_x"));
+}

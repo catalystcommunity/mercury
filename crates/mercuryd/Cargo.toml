@@ -1,0 +1,39 @@
+[package]
+name = "mercuryd"
+description = "Mercury server: webhook intake, routing, connectors, web API, and admin CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mercuryd"
+path = "src/main.rs"
+
+[dependencies]
+mercury-core.workspace = true
+mercury-store.workspace = true
+mercury-github.workspace = true
+mercury-discord.workspace = true
+mercury-linkkeys.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

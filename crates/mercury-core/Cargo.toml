@@ -1,0 +1,16 @@
+[package]
+name = "mercury-core"
+description = "Platform-neutral events, messages, routing rules, and the connector contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+time.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

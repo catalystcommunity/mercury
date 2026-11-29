@@ -1,0 +1,31 @@
+{
+  "settings": {
+    "public_url": "https://mercury.example.org",
+    "linkkeys.rp_address": "linkkeys.linkkeys.svc.cluster.local:4987",
+    "linkkeys.rp_fingerprints": "<sha256 hex of the RP TLS key>",
+    "linkkeys.rp_domain": "example.org",
+    "linkkeys.application_id": "mercury",
+    "linkkeys.allowed_domains": "example.org",
+    "discord.client_id": "<Discord application ID>",
+    "github.client_id": "<GitHub OAuth client ID>"
+  },
+  "admin_grants": [
+    {"domain": "example.org", "user_id": "<LinkKeys user ID of the first admin>"}
+  ],
+  "rules": [
+    {
+      "name": "Org pull requests to the dev channel",
+      "source": "github",
+      "event_pattern": "pull_request.*",
+      "scope_pattern": "catalystcommunity/*",
+      "target": {"type": "channel", "connector": "discord", "channel_id": "<channel ID>"}
+    },
+    {
+      "name": "Review requests by DM",
+      "source": "github",
+      "event_pattern": "pull_request.review_requested",
+      "scope_pattern": "*",
+      "target": {"type": "participants", "roles": ["requested_reviewer"]}
+    }
+  ]
+}

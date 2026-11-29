@@ -1,0 +1,15 @@
+name: mercury-test
+description: "Format, lint, and test the Rust workspace; type-check and build the UI"
+job:
+  image: containers.catalystsquad.com/public/reactorcide/runnerbase:latest
+  command: "bash ${REACTORCIDE_CODE_DIR:-/job/src}/.reactorcide/jobs/scripts/test.sh"
+  working_dir: /job
+  timeout: 3600
+  resources:
+    cpu:
+      request: "2"
+      limit: "4"
+    memory:
+      limit: "6Gi"
+run_local:
+  user: host

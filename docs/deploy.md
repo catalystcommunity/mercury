@@ -1,0 +1,88 @@
+# Deploy Mercury
+
+The deploy job is `.reactorcide/jobs/deploy.yaml`. It builds the image with
+BuildKit, writes the Kubernetes Secrets from the Reactorcide store, runs
+`helm upgrade`, and applies the bootstrap document.
+
+The job holds no data about the environment. All of that data is in the
+store.
+
+## 1. Make the store keys
+
+Path `catalystcommunity/mercury`:
+
+| Key | Contents |
+| --- | --- |
+| `namespace` | Kubernetes namespace. |
+| `registry` | Registry host. |
+| `image-path` | Image path in the registry. |
+| `values` | Helm overlay text. Template: `deploy/values-example.yaml`. |
+| `bootstrap` | Bootstrap JSON. Template: `deploy/bootstrap-example.json`. |
+| `linkkeys-api-key` | API key of the LinkKeys application account. |
+| `github-webhook-secret` | Secret of the GitHub organization webhook. |
+| `github-client-secret` | GitHub OAuth client secret. |
+| `discord-bot-token` | Discord bot token. |
+| `discord-client-secret` | Discord OAuth client secret. |
+
+The job also reads `catalystcommunity/registry:user`, `:password`, and
+`catalystcommunity/k8s:kubeconfig`.
+
+An empty value turns off its feature. Make each key before the first run,
+also with an empty or placeholder value.
+
+The job makes `SECRET_MERCURY__TOKEN_KEY` one time, in the Secret
+`mercury-token-key`. Do not delete that Secret: a new key makes the stored
+provider tokens unreadable. Then each person must link their accounts again.
+
+## 2. Apply the secret grants
+
+```sh
+reactorcide secret-grants --api-url <coordinator URL> apply --file .reactorcide/secret-grants.yaml
+```
+
+The grants give the three store paths to the job `mercury-deploy` only, on
+the base branch.
+
+## 3. Deploy
+
+- CI: push to the `production` branch. The workflow is
+  `.reactorcide/workflows/deploy.yaml`.
+- Local, with the local store: `tools/deploy.sh dev` or
+  `tools/deploy.sh release`.
+
+## 4. Set up the outside systems
+
+### LinkKeys
+
+Make an application account on the RP server:
+
+```sh
+linkkeys user create mercury "Mercury" --application-id mercury --api-key
+```
+
+The consent screen shows the display name. Put the API key in
+`linkkeys-api-key`. Put the RP address, fingerprints, and domain in the
+bootstrap settings `linkkeys.rp_address`, `linkkeys.rp_fingerprints`, and
+`linkkeys.rp_domain`.
+
+### GitHub
+
+- Organization webhook: payload URL `<public_url>/hooks/github`, content
+  type `application/json`, the secret from `github-webhook-secret`. Select
+  the events to send.
+- OAuth app (account linking): callback URL
+  `<public_url>/auth/link/github/callback`. Put the client ID in the
+  `github.client_id` setting and the secret in `github-client-secret`.
+
+### Discord
+
+- Make an application with a bot. Put the bot token in
+  `discord-bot-token`. Invite the bot to the server with the permissions
+  "View Channels", "Send Messages", and "Embed Links".
+- OAuth2 redirect: `<public_url>/auth/link/discord/callback`. Put the
+  application ID in the `discord.client_id` setting and the client secret in
+  `discord-client-secret`.
+- A person must share a server with the bot to get a DM from it.
+- Terms of Service URL: `<public_url>/terms.html`. Privacy Policy URL:
+  `<public_url>/privacy.html`. The files are in `ui/public/`. Deploy them
+  before you set the URLs.

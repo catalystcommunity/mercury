@@ -1,0 +1,52 @@
+# Build the Mercury image with BuildKit and deploy it with Helm.
+#
+# This job holds no instance data. The namespace, the registry, the Helm
+# overlay, and every secret come from the secret store:
+#
+#   catalystcommunity/mercury:namespace           Kubernetes namespace
+#   catalystcommunity/mercury:registry            registry host
+#   catalystcommunity/mercury:image-path          image path in the registry
+#   catalystcommunity/mercury:values              Helm overlay text (deploy/values-example.yaml)
+#   catalystcommunity/mercury:bootstrap           bootstrap JSON, optional (deploy/bootstrap-example.json)
+#   catalystcommunity/mercury:linkkeys-api-key    LinkKeys application account API key
+#   catalystcommunity/mercury:github-webhook-secret
+#   catalystcommunity/mercury:github-client-secret
+#   catalystcommunity/mercury:discord-bot-token
+#   catalystcommunity/mercury:discord-client-secret
+#   catalystcommunity/registry:user, :password    registry push and pull
+#   catalystcommunity/k8s:kubeconfig              cluster access
+#
+# Local run with the local store (a dev build of the working tree):
+#   tools/deploy.sh dev
+name: mercury-deploy
+description: "Build the Mercury image and deploy it with Helm"
+job:
+  image: containers.catalystsquad.com/public/reactorcide/runnerbase:latest
+  command: "bash ${REACTORCIDE_CODE_DIR:-/job/src}/.reactorcide/jobs/scripts/deploy.sh"
+  timeout: 3600
+  capabilities:
+    - builder
+  resources:
+    cpu:
+      request: "2"
+      limit: "4"
+    memory:
+      limit: "8Gi"
+run_local:
+  user: host
+environment:
+  DEPLOY_MODE: "release"
+  HELM_RELEASE: "mercury"
+  K8S_NAMESPACE: "${secret:catalystcommunity/mercury:namespace}"
+  REGISTRY: "${secret:catalystcommunity/mercury:registry}"
+  IMAGE_PATH: "${secret:catalystcommunity/mercury:image-path}"
+  REGISTRY_USER: "${secret:catalystcommunity/registry:user}"
+  REGISTRY_PASSWORD: "${secret:catalystcommunity/registry:password}"
+  KUBECONFIG_CONTENT: "${secret:catalystcommunity/k8s:kubeconfig}"
+  DEPLOY_VALUES: "${secret:catalystcommunity/mercury:values}"
+  BOOTSTRAP_JSON: "${secret:catalystcommunity/mercury:bootstrap}"
+  LINKKEYS_API_KEY: "${secret:catalystcommunity/mercury:linkkeys-api-key}"
+  GITHUB_WEBHOOK_SECRET: "${secret:catalystcommunity/mercury:github-webhook-secret}"
+  GITHUB_CLIENT_SECRET: "${secret:catalystcommunity/mercury:github-client-secret}"
+  DISCORD_BOT_TOKEN: "${secret:catalystcommunity/mercury:discord-bot-token}"
+  DISCORD_CLIENT_SECRET: "${secret:catalystcommunity/mercury:discord-client-secret}"

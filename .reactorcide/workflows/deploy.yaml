@@ -1,0 +1,25 @@
+# Deploy on each push to `production` that changes the server, the UI, the
+# chart, or the deploy job. Fast-forward `production` to `main` to deploy.
+# The job name is what the secret grants match.
+id: mercury-deploy
+name: mercury deploy
+on:
+  events:
+    - push
+  branches:
+    - production
+paths:
+  include:
+    - "crates/**"
+    - "ui/**"
+    - "helm/**"
+    - "Containerfile"
+    - "Cargo.toml"
+    - "Cargo.lock"
+    - "rust-toolchain.toml"
+    - ".reactorcide/jobs/deploy.yaml"
+    - ".reactorcide/jobs/scripts/deploy.sh"
+    - ".reactorcide/jobs/scripts/builder.sh"
+jobs:
+  mercury-deploy:
+    job_file: deploy.yaml

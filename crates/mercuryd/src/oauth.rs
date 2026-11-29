@@ -1,0 +1,328 @@
+//! Link an outside account (Discord, GitHub) to the signed-in LinkKeys
+//! principal with an OAuth 2.0 authorization code flow.
+//!
+//! The link is only made while a LinkKeys session is active, and the flow
+//! state is bound both to that principal and to the browser. The provider
+//! tokens are sealed (AES-256-GCM) before they go in the database, so a
+//! later feature can act for the person ("on behalf of").
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap};
+use axum::response::Response;
+use mercury_core::ExternalAccount;
+use mercury_store::{random_token, token_hash, PendingFlow};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::config;
+use crate::state::AppRef;
+use crate::web::{back_to_ui, clear_cookie, cookie, redirect, set_cookie, Session, FLOW_COOKIE};
+
+const FLOW_TTL: time::Duration = time::Duration::minutes(10);
+
+/// Provider endpoints. Real values by default; tests replace them.
+#[derive(Clone, Debug)]
+pub struct Endpoints {
+    pub discord_authorize: String,
+    pub discord_token: String,
+    pub discord_user: String,
+    pub github_authorize: String,
+    pub github_token: String,
+    pub github_user: String,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            discord_authorize: "https://discord.com/oauth2/authorize".into(),
+            discord_token: "https://discord.com/api/oauth2/token".into(),
+            discord_user: "https://discord.com/api/v10/users/@me".into(),
+            github_authorize: "https://github.com/login/oauth/authorize".into(),
+            github_token: "https://github.com/login/oauth/access_token".into(),
+            github_user: "https://api.github.com/user".into(),
+        }
+    }
+}
+
+/// One provider, resolved from settings and secrets.
+pub struct Provider {
+    pub key: &'static str,
+    pub client_id: String,
+    pub client_secret: String,
+    pub scopes: String,
+    pub authorize: String,
+    pub token: String,
+    pub user: String,
+}
+
+/// Providers that can link. `None` when the provider is unknown or not
+/// configured.
+pub fn provider(app: &AppRef, key: &str) -> Option<Provider> {
+    let e = &app.oauth_endpoints;
+    let (key, client_id, secret, scopes, default_scopes, authorize, token, user) = match key {
+        "discord" => (
+            "discord",
+            config::get(&app.store, "discord.client_id"),
+            app.secrets.discord_client_secret.clone(),
+            config::get(&app.store, "discord.oauth_scopes"),
+            "identify",
+            &e.discord_authorize,
+            &e.discord_token,
+            &e.discord_user,
+        ),
+        "github" => (
+            "github",
+            config::get(&app.store, "github.client_id"),
+            app.secrets.github_client_secret.clone(),
+            config::get(&app.store, "github.oauth_scopes"),
+            "read:user",
+            &e.github_authorize,
+            &e.github_token,
+            &e.github_user,
+        ),
+        _ => return None,
+    };
+    Some(Provider {
+        key,
+        client_id: client_id?,
+        client_secret: secret?,
+        scopes: scopes.unwrap_or_else(|| default_scopes.into()),
+        authorize: authorize.clone(),
+        token: token.clone(),
+        user: user.clone(),
+    })
+}
+
+pub const PROVIDERS: &[&str] = &["discord", "github"];
+
+fn redirect_uri(public: &str, provider: &str) -> String {
+    format!("{public}/auth/link/{provider}/callback")
+}
+
+pub async fn start(
+    State(app): State<AppRef>,
+    session: Result<Session, crate::web::ApiError>,
+    Path(key): Path<String>,
+) -> Response {
+    let Ok(Session(principal)) = session else {
+        return back_to_ui("error", "Sign in with LinkKeys first");
+    };
+    let Some(public) = config::public_url(&app.store) else {
+        return back_to_ui("error", "Mercury has no public_url setting");
+    };
+    let Some(p) = provider(&app, &key) else {
+        return back_to_ui(
+            "error",
+            &format!("Linking {key} accounts is not configured"),
+        );
+    };
+    let state = random_token();
+    let binding = random_token();
+    let flow = PendingFlow {
+        kind: format!("oauth:{}", p.key),
+        binding_hash: token_hash(&binding),
+        nonce: None,
+        domain: None,
+        principal_id: Some(principal.id.clone()),
+        return_to: None,
+        expires_at: mercury_store::now() + FLOW_TTL,
+    };
+    if let Err(e) = app.store.put_pending(&state, &flow) {
+        tracing::error!(error = %e, "store pending link");
+        return back_to_ui("error", "Linking failed");
+    }
+    let enc = mercury_linkkeys::urlencode;
+    let url = format!(
+        "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&prompt=consent",
+        p.authorize,
+        enc(&p.client_id),
+        enc(&redirect_uri(&public, p.key)),
+        enc(&p.scopes),
+        enc(&state),
+    );
+    let mut resp = redirect(&url);
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        set_cookie(
+            FLOW_COOKIE,
+            &binding,
+            FLOW_TTL.whole_seconds(),
+            app.secure_cookies(),
+        ),
+    );
+    resp
+}
+
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+}
+
+pub async fn callback(
+    State(app): State<AppRef>,
+    headers: HeaderMap,
+    session: Result<Session, crate::web::ApiError>,
+    Path(key): Path<String>,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    let Ok(Session(principal)) = session else {
+        return back_to_ui(
+            "error",
+            "Your Mercury session ended. Sign in and link again.",
+        );
+    };
+    let Some(state) = q.state else {
+        return back_to_ui("error", "The link reply has no state");
+    };
+    let flow = match app.store.take_pending(&state) {
+        Ok(Some(f)) if f.kind == format!("oauth:{key}") => f,
+        Ok(_) => return back_to_ui("error", "The link expired or was already used. Try again."),
+        Err(e) => {
+            tracing::error!(error = %e, "take pending link");
+            return back_to_ui("error", "Linking failed");
+        }
+    };
+    let bound = cookie(&headers, FLOW_COOKIE).map(|b| token_hash(&b) == flow.binding_hash);
+    if bound != Some(true) || flow.principal_id.as_deref() != Some(principal.id.as_str()) {
+        return back_to_ui(
+            "error",
+            "The link started in another browser or session. Try again.",
+        );
+    }
+    if let Some(err) = q.error {
+        return back_to_ui("error", &format!("{key} refused the link: {err}"));
+    }
+    let Some(code) = q.code else {
+        return back_to_ui("error", "The link reply has no code");
+    };
+    let (Some(p), Some(public)) = (provider(&app, &key), config::public_url(&app.store)) else {
+        return back_to_ui(
+            "error",
+            &format!("Linking {key} accounts is not configured"),
+        );
+    };
+
+    let tokens = match exchange(&app, &p, &public, &code).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(provider = key, error = %e, "oauth code exchange failed");
+            return back_to_ui("error", &format!("{key} did not accept the link"));
+        }
+    };
+    let access = tokens
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let user = match fetch_user(&app, &p, &access).await {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(provider = key, error = %e, "oauth user fetch failed");
+            return back_to_ui("error", &format!("Could not read your {key} account"));
+        }
+    };
+
+    let scopes = tokens
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let sealed = app.sealer.as_ref().map(|s| {
+        let expires_at = tokens
+            .get("expires_in")
+            .and_then(Value::as_i64)
+            .map(|secs| (mercury_store::now() + time::Duration::seconds(secs)).unix_timestamp());
+        let plain = json!({
+            "access_token": access,
+            "refresh_token": tokens.get("refresh_token"),
+            "expires_at": expires_at,
+        });
+        s.seal(
+            plain.to_string().as_bytes(),
+            &format!("{key}:{}", principal.id),
+        )
+    });
+    if sealed.is_none() {
+        tracing::warn!(
+            "SECRET_MERCURY__TOKEN_KEY is not set: the link is kept, the provider token is not"
+        );
+    }
+    let account = ExternalAccount {
+        provider: p.key.into(),
+        external_id: user.0,
+    };
+    let result = app.store.link_account(
+        &principal.id,
+        &account,
+        Some(&user.1),
+        scopes.as_deref(),
+        sealed.as_deref(),
+    );
+    let secure = app.secure_cookies();
+    let mut resp = match result {
+        Ok(_) => back_to_ui("notice", &format!("Linked {key} account {}", user.1)),
+        Err(mercury_store::StoreError::Conflict(m)) => back_to_ui("error", &m),
+        Err(e) => {
+            tracing::error!(error = %e, "link account");
+            back_to_ui("error", "Linking failed")
+        }
+    };
+    resp.headers_mut()
+        .append(header::SET_COOKIE, clear_cookie(FLOW_COOKIE, secure));
+    resp
+}
+
+async fn exchange(app: &AppRef, p: &Provider, public: &str, code: &str) -> anyhow::Result<Value> {
+    let resp = app
+        .http
+        .post(&p.token)
+        .header("Accept", "application/json")
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &redirect_uri(public, p.key)),
+            ("client_id", &p.client_id),
+            ("client_secret", &p.client_secret),
+        ])
+        .send()
+        .await?;
+    let status = resp.status();
+    let v: Value = resp.json().await?;
+    if !status.is_success() || v.get("access_token").and_then(Value::as_str).is_none() {
+        // GitHub answers 200 with an `error` field.
+        anyhow::bail!(
+            "token endpoint {status}: {}",
+            v.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("no access_token")
+        );
+    }
+    Ok(v)
+}
+
+/// The stable account ID and the display name.
+async fn fetch_user(app: &AppRef, p: &Provider, access: &str) -> anyhow::Result<(String, String)> {
+    let resp = app
+        .http
+        .get(&p.user)
+        .bearer_auth(access)
+        .header("Accept", "application/json")
+        .header("User-Agent", "mercury")
+        .send()
+        .await?
+        .error_for_status()?;
+    let v: Value = resp.json().await?;
+    let id = match v.get("id") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => anyhow::bail!("user reply has no id"),
+    };
+    let name = v
+        .get("login")
+        .or_else(|| v.get("username"))
+        .and_then(Value::as_str)
+        .unwrap_or(&id)
+        .to_string();
+    Ok((id, name))
+}

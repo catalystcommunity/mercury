@@ -1,0 +1,4 @@
+# Dev build: tag dev-<utc>-<sha>[-dirty] from the working tree, no :latest,
+# pull policy Always.
+environment:
+  DEPLOY_MODE: "dev"

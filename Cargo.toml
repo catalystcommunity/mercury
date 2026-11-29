@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mercury-core",
+    "crates/mercury-store",
+    "crates/mercury-github",
+    "crates/mercury-discord",
+    "crates/mercury-linkkeys",
+    "crates/mercuryd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+mercury-core = { path = "crates/mercury-core" }
+mercury-store = { path = "crates/mercury-store" }
+mercury-github = { path = "crates/mercury-github" }
+mercury-discord = { path = "crates/mercury-discord" }
+mercury-linkkeys = { path = "crates/mercury-linkkeys" }
+
+# LinkKeys v0.16.13. The transport crate comes from the same revision so the
+# CSIL-RPC envelope matches the server.
+liblinkkeys = { git = "https://github.com/catalystcommunity/linkkeys", rev = "50325a3e3fb2c3ad68cab24584569519d24a058e" }
+linkkeys-rpc-client = { git = "https://github.com/catalystcommunity/linkkeys", rev = "50325a3e3fb2c3ad68cab24584569519d24a058e" }
+csilgen-transport = { git = "https://github.com/catalystcommunity/linkkeys", rev = "50325a3e3fb2c3ad68cab24584569519d24a058e" }
+
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+hickory-resolver = "0.26"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.8"
+aes-gcm = "0.10"
+subtle = "2"
+async-trait = "0.1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+clap = { version = "4", features = ["derive", "env"] }
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

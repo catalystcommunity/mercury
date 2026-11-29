@@ -1,0 +1,29 @@
+/* Styles for the static legal pages (terms.html, privacy.html). The CSP
+   allows no inline styles, so the pages use this file. */
+:root {
+  color-scheme: light dark;
+  --fg: light-dark(#1d1f23, #e6e7ea);
+  --muted: light-dark(#5b606b, #a3a8b3);
+  --bg: light-dark(#ffffff, #15171b);
+  --rule: light-dark(#dfe1e6, #2c3038);
+  --link: light-dark(#2357c6, #8db1ff);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 44rem; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
+h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 0.25rem; }
+h2 { font-size: 1.2rem; margin: 2.25rem 0 0.5rem; padding-top: 1rem; border-top: 1px solid var(--rule); }
+.meta { color: var(--muted); margin: 0 0 1.5rem; }
+a { color: var(--link); }
+code { font: 0.92em ui-monospace, "SF Mono", Menlo, monospace; padding: 0.05em 0.3em; border: 1px solid var(--rule); border-radius: 4px; }
+li { margin: 0.3rem 0; }
+table { border-collapse: collapse; width: 100%; margin: 0.75rem 0; font-size: 0.95rem; }
+th, td { text-align: left; vertical-align: top; padding: 0.5rem 0.6rem; border-bottom: 1px solid var(--rule); }
+th { white-space: nowrap; }
+nav.legal { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--rule); color: var(--muted); }
+nav.legal a { margin-right: 1rem; }

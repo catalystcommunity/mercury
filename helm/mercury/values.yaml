@@ -1,0 +1,48 @@
+# Defaults hold no instance data. The instance overlay (hostnames, the
+# gateway) is the DEPLOY_VALUES secret in the Reactorcide store; see
+# deploy/values-example.yaml.
+
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: regcred
+
+# SQLite and the audit log live on one volume, so one replica only, and a
+# Recreate rollout (two pods must never write the same database).
+persistence:
+  size: 2Gi
+  storageClass: ""
+
+# Kubernetes Secrets with SECRET_MERCURY__* keys. The deploy job writes
+# them from the Reactorcide store.
+secretNames:
+  - mercury-secrets
+  - mercury-token-key
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+terminationGracePeriodSeconds: 40
+
+logFilter: "info,tower_http=warn"
+
+nodeSelector: {}
+tolerations: []
+
+service:
+  port: 8080
+
+gateway:
+  httpRoute:
+    enabled: false
+    parentGateway: ""
+    parentNamespace: ""
+    parentSection: ""
+    hostnames: []

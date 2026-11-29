@@ -1,0 +1,16 @@
+# Example instance overlay. A real overlay describes a network, so it never
+# lives in this repository. Put its text in the Reactorcide store key
+# catalystcommunity/mercury:values (the DEPLOY_VALUES secret of the deploy
+# job). Replace each example value.
+gateway:
+  httpRoute:
+    enabled: true
+    parentGateway: "<gateway name>"
+    parentNamespace: "<gateway namespace>"
+    parentSection: "<listener name>"
+    hostnames:
+      - "mercury.example.org"
+
+persistence:
+  storageClass: ""
+  size: 2Gi
