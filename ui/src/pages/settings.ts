@@ -5,6 +5,7 @@ interface Status {
   public_url: string | null;
   linkkeys: { rp_address: boolean; rp_fingerprints: number; rp_domain: boolean; api_key: boolean };
   github: { webhook_secret: boolean; oauth: boolean; webhook_url: string | null };
+  vcsstar: { webhook_secret: boolean; webhook_url: string | null };
   discord: { bot_token: boolean; oauth: boolean };
   token_key: boolean;
 }
@@ -30,6 +31,7 @@ export async function settingsPage(_me: Me): Promise<HTMLElement> {
       check(status.linkkeys.rp_address && status.linkkeys.rp_fingerprints > 0 && status.linkkeys.rp_domain, "LinkKeys RP connection", "settings linkkeys.*"),
       check(status.linkkeys.api_key, "LinkKeys API key", secret("LINKKEYS_API_KEY")),
       check(status.github.webhook_secret, "GitHub webhook secret", secret("GITHUB_WEBHOOK_SECRET")),
+      check(status.vcsstar.webhook_secret, "VCSStar webhook secret", secret("VCSSTAR_WEBHOOK_SECRET")),
       check(status.github.oauth, "GitHub account linking", `setting github.client_id and ${secret("GITHUB_CLIENT_SECRET")}`),
       check(status.discord.bot_token, "Discord bot token", secret("DISCORD_BOT_TOKEN")),
       check(status.discord.oauth, "Discord account linking", `setting discord.client_id and ${secret("DISCORD_CLIENT_SECRET")}`),
@@ -37,6 +39,9 @@ export async function settingsPage(_me: Me): Promise<HTMLElement> {
     ),
     status.github.webhook_url
       ? h("p", {}, "GitHub org webhook URL: ", h("code", {}, status.github.webhook_url), ". Content type application/json, with the webhook secret.")
+      : null,
+    status.vcsstar.webhook_url
+      ? h("p", {}, "VCSStar hook endpoint URL: ", h("code", {}, status.vcsstar.webhook_url), ". Kind https, content type json, with the webhook secret.")
       : null,
   );
 

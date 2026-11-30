@@ -51,6 +51,7 @@ pub fn router(app: AppRef, ui_dir: Option<&Path>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route("/hooks/github", post(webhooks::github))
+        .route("/hooks/vcsstar", post(webhooks::vcsstar))
         // Both forms: the URL in the Discord portal may end with a slash.
         .route("/discord/interactions", post(discord::interactions))
         .route("/discord/interactions/", post(discord::interactions))

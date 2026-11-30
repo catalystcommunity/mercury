@@ -57,6 +57,23 @@ fn author(v: &Value) -> Option<Author> {
     })
 }
 
+/// The body of a comment event: who did what, and an excerpt of the text.
+/// A deleted comment gets no excerpt.
+fn comment_body(actor: &str, action: &str, place: &str, v: &Value) -> String {
+    let verb = match action {
+        "edited" => "edited a comment on",
+        "deleted" => "deleted a comment on",
+        _ => "commented on",
+    };
+    let mut body = format!("**{actor}** {verb} {place}");
+    if action != "deleted" {
+        if let Some(text) = s(v, "/comment/body").filter(|b| !b.trim().is_empty()) {
+            body.push_str(&format!("\n> {}", excerpt(text, 300).replace('\n', "\n> ")));
+        }
+    }
+    body
+}
+
 pub fn message(event_name: &str, kind: &str, v: &Value) -> Message {
     let repo = s(v, "/repository/full_name").unwrap_or("").to_string();
     let actor = login(v, "/sender");
@@ -167,10 +184,21 @@ pub fn message(event_name: &str, kind: &str, v: &Value) -> Message {
             m.title = format!("{repo}#{num}: {}", issue["title"].as_str().unwrap_or(""));
             m.url = s(v, "/comment/html_url").map(str::to_string);
             m.color = Some(BLUE);
-            m.body = format!(
-                "**{actor}** commented on the {what}\n> {}",
-                excerpt(s(v, "/comment/body").unwrap_or(""), 300).replace('\n', "\n> ")
-            );
+            m.body = comment_body(&actor, action, &format!("the {what}"), v);
+        }
+        "pull_request_review_comment" => {
+            let pr = &v["pull_request"];
+            let num = pr["number"].as_u64().unwrap_or(0);
+            m.title = format!("{repo}#{num}: {}", pr["title"].as_str().unwrap_or(""));
+            m.url = s(v, "/comment/html_url")
+                .or(pr["html_url"].as_str())
+                .map(str::to_string);
+            m.color = Some(BLUE);
+            let place = match s(v, "/comment/path") {
+                Some(path) => format!("`{path}`"),
+                None => "the pull request".to_string(),
+            };
+            m.body = comment_body(&actor, action, &place, v);
         }
         "push" => {
             let branch = s(v, "/ref")

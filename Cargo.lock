@@ -1478,6 +1478,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-vcsstar"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmac",
+ "mercury-core",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "time",
+]
+
+[[package]]
 name = "mercuryd"
 version = "0.1.0"
 dependencies = [
@@ -1493,6 +1507,7 @@ dependencies = [
  "mercury-github",
  "mercury-linkkeys",
  "mercury-store",
+ "mercury-vcsstar",
  "reqwest",
  "serde",
  "serde_json",

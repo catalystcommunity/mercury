@@ -13,6 +13,7 @@ path = "src/main.rs"
 mercury-core.workspace = true
 mercury-store.workspace = true
 mercury-github.workspace = true
+mercury-vcsstar.workspace = true
 mercury-discord.workspace = true
 mercury-linkkeys.workspace = true
 axum.workspace = true

@@ -61,6 +61,7 @@ fn harness(endpoints: crate::oauth::Endpoints) -> Harness {
     let fake = Arc::new(FakeConnector::default());
     let secrets = Secrets {
         github_webhook_secret: Some(WEBHOOK_SECRET.into()),
+        vcsstar_webhook_secret: Some(WEBHOOK_SECRET.into()),
         github_client_secret: Some("gh-client-secret".into()),
         discord_client_secret: Some("dc-client-secret".into()),
         token_key: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
@@ -146,6 +147,107 @@ const PR_BODY: &str = r#"{
   "repository": {"full_name": "catalystcommunity/mercury"},
   "sender": {"id": 1, "login": "alice"}
 }"#;
+
+fn vcsstar_hook(body: &str, sig: Option<String>, delivery: &str) -> Request<Body> {
+    let mut b = Request::post("/hooks/vcsstar")
+        .header("x-vcsstar-event", "pr_comment")
+        .header("x-vcsstar-delivery", delivery)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(s) = sig {
+        b = b.header("x-vcsstar-signature-256", s);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn vcsstar_comment_to_channel() {
+    let mut h = harness(Default::default());
+    h.app
+        .store
+        .set_setting("vcsstar.web_url", "https://vcs.test")
+        .unwrap();
+    h.app
+        .store
+        .add_rule(&NewRule {
+            name: "vcsstar comments".into(),
+            enabled: true,
+            source: "vcsstar".into(),
+            event_pattern: "pull_request_comment.created".into(),
+            scope_pattern: "acme/*".into(),
+            target: Target::Channel {
+                connector: "discord".into(),
+                channel_id: "chan-v".into(),
+            },
+        })
+        .unwrap();
+    let body = r#"{"lane":"repo:acme/widgets","seq":9,"kind":"pr_comment",
+        "actor":{"user_id":"u-1","domain":"example.org","handle":"alice","display_name":"Alice"},
+        "repo":{"org":"acme","name":"widgets","instance":null},"org":"acme","subject":"5",
+        "payload":{"type":"pull_request","number":5,"comment_id":"c-1"}}"#;
+
+    let (s, _, _) = call(&h.router, vcsstar_hook(body, None, "v0")).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, v) = call(
+        &h.router,
+        vcsstar_hook(body, Some(sign(body.as_bytes())), "v1"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    // A second endpoint (another delivery ID) for the same lane and seq.
+    let (s, _, v) = call(
+        &h.router,
+        vcsstar_hook(body, Some(sign(body.as_bytes())), "v2"),
+    )
+    .await;
+    assert_eq!(
+        (s, v["status"].as_str()),
+        (StatusCode::OK, Some("duplicate"))
+    );
+
+    // With vcsstar.skip_mirrored, an import by a GitHub shadow identity
+    // and a GitHub delivery about a VCSStar mirror are both ignored.
+    h.app
+        .store
+        .set_setting("vcsstar.skip_mirrored", "true")
+        .unwrap();
+    let shadow = body
+        .replace("example.org", "github.com")
+        .replace("\"seq\":9", "\"seq\":10");
+    let (s, _, v) = call(
+        &h.router,
+        vcsstar_hook(&shadow, Some(sign(shadow.as_bytes())), "v3"),
+    )
+    .await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("ignored")));
+    let mirror = PR_BODY.replace(
+        "\"title\": \"Router\",",
+        "\"title\": \"Router\", \"body\": \"x <!-- vcsstar:pr:1 -->\",",
+    );
+    assert_ne!(mirror, PR_BODY);
+    let (s, _, v) = call(
+        &h.router,
+        hook(&mirror, Some(sign(mirror.as_bytes())), "g1"),
+    )
+    .await;
+    assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("ignored")));
+
+    let event = h.rx.try_recv().expect("one event queued");
+    assert!(h.rx.try_recv().is_err());
+    crate::dispatch::process(&h.app, &event).await;
+    let sent = h.fake.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0].0,
+        Address::Channel {
+            channel_id: "chan-v".into()
+        }
+    );
+    assert_eq!(sent[0].1.title, "acme/widgets#5");
+    assert_eq!(
+        sent[0].1.url.as_deref(),
+        Some("https://vcs.test/acme/widgets/pulls/5")
+    );
+}
 
 #[tokio::test]
 async fn webhook_to_channel_and_dm() {

@@ -108,6 +108,23 @@ pub fn normalize(
     })
 }
 
+/// True when the delivery is about an item that VCSStar wrote to GitHub as
+/// a mirror: the body of the most specific object (comment, then review,
+/// then pull request or issue) has a `<!-- vcsstar` marker. A GitHub
+/// comment on a pull request that came from VCSStar is not a mirror.
+pub fn mirrored_from_vcsstar(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let object = ["/comment", "/review", "/pull_request", "/issue"]
+        .iter()
+        .find_map(|p| v.pointer(p));
+    object
+        .and_then(|o| o.get("body"))
+        .and_then(Value::as_str)
+        .is_some_and(|b| b.contains("<!-- vcsstar"))
+}
+
 /// A GitHub user object to an account. The numeric ID is stable; the login
 /// can change.
 pub(crate) fn account(user: &Value) -> Option<ExternalAccount> {
@@ -272,6 +289,60 @@ mod tests {
         assert_eq!(kind("timed_out"), "workflow_run.failed");
         assert_eq!(kind("success"), "workflow_run.completed");
         assert_eq!(kind("cancelled"), "workflow_run.completed");
+    }
+
+    #[test]
+    fn comments_and_reviews() {
+        let pr = r#""pull_request":{"number":3,"title":"Fix","html_url":"https://github.com/o/r/pull/3","user":{"id":1,"login":"alice"}}"#;
+        let repo = r#""repository":{"full_name":"o/r"},"sender":{"id":2,"login":"bob"}"#;
+
+        let body = format!(
+            r#"{{"action":"created",{pr},"comment":{{"body":"Use a const here.","path":"src/lib.rs","html_url":"https://github.com/o/r/pull/3#discussion_r1","user":{{"id":2,"login":"bob"}}}},{repo}}}"#
+        );
+        let e = normalize("pull_request_review_comment", None, body.as_bytes()).unwrap();
+        assert_eq!(e.kind, "pull_request_review_comment.created");
+        assert_eq!(e.message.title, "o/r#3: Fix");
+        assert!(e.message.body.contains("**bob** commented on `src/lib.rs`"));
+        assert!(e.message.body.contains("> Use a const here."));
+        assert!(e.message.url.as_deref().unwrap().ends_with("discussion_r1"));
+        let roles: Vec<_> = e.participants.iter().map(|p| p.role.as_str()).collect();
+        assert_eq!(roles, vec!["author", "commenter"]);
+
+        let body = format!(
+            r#"{{"action":"created","issue":{{"number":3,"title":"Fix","pull_request":{{}},"user":{{"id":1,"login":"alice"}}}},"comment":{{"body":"LGTM","user":{{"id":2,"login":"bob"}}}},{repo}}}"#
+        );
+        let e = normalize("issue_comment", None, body.as_bytes()).unwrap();
+        assert_eq!(e.kind, "issue_comment.created");
+        assert!(e
+            .message
+            .body
+            .contains("**bob** commented on the pull request\n> LGTM"));
+
+        let body = format!(
+            r#"{{"action":"deleted","issue":{{"number":4,"title":"Bug","user":{{"id":1,"login":"alice"}}}},"comment":{{"body":"secret text","user":{{"id":2,"login":"bob"}}}},{repo}}}"#
+        );
+        let e = normalize("issue_comment", None, body.as_bytes()).unwrap();
+        assert_eq!(e.message.body, "**bob** deleted a comment on the issue");
+
+        let body = format!(
+            r#"{{"action":"submitted",{pr},"review":{{"state":"approved","body":"","user":{{"id":2,"login":"bob"}}}},{repo}}}"#
+        );
+        let e = normalize("pull_request_review", None, body.as_bytes()).unwrap();
+        assert_eq!(e.kind, "pull_request_review.submitted");
+        assert_eq!(e.message.body, "**bob** approved the pull request");
+    }
+
+    #[test]
+    fn vcsstar_mirror_marker() {
+        let mirrored =
+            br#"{"comment":{"body":"LGTM\n\n<!-- vcsstar:comment:c-1 -->"},"issue":{"body":"x"}}"#;
+        assert!(mirrored_from_vcsstar(mirrored));
+        let synced = br#"{"review":{"body":"ok <!-- vcsstar-sync:o/r:k -->"}}"#;
+        assert!(mirrored_from_vcsstar(synced));
+        // A native GitHub comment on a pull request that came from VCSStar.
+        let native = br#"{"comment":{"body":"LGTM"},"issue":{"body":"<!-- vcsstar:pr:1 -->"}}"#;
+        assert!(!mirrored_from_vcsstar(native));
+        assert!(!mirrored_from_vcsstar(br#"{"zen":"hi"}"#));
     }
 
     #[test]

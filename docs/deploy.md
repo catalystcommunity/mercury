@@ -21,6 +21,7 @@ Path `catalystcommunity/mercury`:
 | `linkkeys-api-key` | API key of the LinkKeys application account. |
 | `github-webhook-secret` | Secret of the GitHub organization webhook. |
 | `github-client-secret` | GitHub OAuth client secret. |
+| `vcsstar-webhook-secret` | Secret of the VCSStar hook endpoint. Use `unset` when there is no endpoint. |
 | `discord-bot-token` | Discord bot token. |
 | `discord-client-secret` | Discord OAuth client secret. |
 
@@ -75,6 +76,17 @@ bootstrap settings `linkkeys.rp_address`, `linkkeys.rp_fingerprints`, and
 - OAuth app (account linking): callback URL
   `<public_url>/auth/link/github/callback`. Put the client ID in the
   `github.client_id` setting and the secret in `github-client-secret`.
+
+### VCSStar
+
+- Hook endpoint for the organization: kind `https`, URL
+  `<public_url>/hooks/vcsstar`, content type `json`, the secret from
+  `vcsstar-webhook-secret`. An empty event filter sends all kinds. To send
+  only comments and reviews, use `pr_comment` and `pr_review`.
+- Put the VCSStar web origin in the `vcsstar.web_url` setting, so messages
+  link to the pull request.
+- With a GitHub mirror and both webhooks on, set `vcsstar.skip_mirrored` to
+  `true` (see docs/architecture.md, "Mirrors").
 
 ### Discord
 

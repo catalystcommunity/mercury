@@ -8,7 +8,9 @@
     "linkkeys.allowed_domains": "",
     "discord.client_id": "<Discord application ID>",
     "discord.public_key": "<Discord application public key>",
-    "github.client_id": "<GitHub OAuth client ID>"
+    "github.client_id": "<GitHub OAuth client ID>",
+    "vcsstar.web_url": "https://vcs.example.org",
+    "vcsstar.skip_mirrored": "true"
   },
   "admin_grants": [
     {"domain": "example.org", "user_id": "<LinkKeys user ID, verified email, or handle of the first admin>"}
@@ -18,6 +20,20 @@
       "name": "Org pull requests to the dev channel",
       "source": "github",
       "event_pattern": "pull_request.*",
+      "scope_pattern": "catalystcommunity/*",
+      "target": {"type": "channel", "connector": "discord", "channel_id": "<channel ID>"}
+    },
+    {
+      "name": "Org comments to the dev channel",
+      "source": "github",
+      "event_pattern": "issue_comment.created",
+      "scope_pattern": "catalystcommunity/*",
+      "target": {"type": "channel", "connector": "discord", "channel_id": "<channel ID>"}
+    },
+    {
+      "name": "VCSStar comments to the dev channel",
+      "source": "vcsstar",
+      "event_pattern": "pull_request_comment.created",
       "scope_pattern": "catalystcommunity/*",
       "target": {"type": "channel", "connector": "discord", "channel_id": "<channel ID>"}
     },

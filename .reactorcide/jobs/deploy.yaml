@@ -11,6 +11,7 @@
 #   catalystcommunity/mercury:linkkeys-api-key    LinkKeys application account API key
 #   catalystcommunity/mercury:github-webhook-secret
 #   catalystcommunity/mercury:github-client-secret
+#   catalystcommunity/mercury:vcsstar-webhook-secret
 #   catalystcommunity/mercury:discord-bot-token
 #   catalystcommunity/mercury:discord-client-secret
 #   catalystcommunity/registry:user, :password    registry push and pull
@@ -48,5 +49,6 @@ environment:
   LINKKEYS_API_KEY: "${secret:catalystcommunity/mercury:linkkeys-api-key}"
   GITHUB_WEBHOOK_SECRET: "${secret:catalystcommunity/mercury:github-webhook-secret}"
   GITHUB_CLIENT_SECRET: "${secret:catalystcommunity/mercury:github-client-secret}"
+  VCSSTAR_WEBHOOK_SECRET: "${secret:catalystcommunity/mercury:vcsstar-webhook-secret}"
   DISCORD_BOT_TOKEN: "${secret:catalystcommunity/mercury:discord-bot-token}"
   DISCORD_CLIENT_SECRET: "${secret:catalystcommunity/mercury:discord-client-secret}"

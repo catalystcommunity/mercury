@@ -1,7 +1,7 @@
 import { api, type AuditRecord, type Me } from "../api";
 import { field, h, notify } from "../dom";
 
-const STAGES = ["", "received", "routed", "delivered", "failed", "rejected", "duplicate"];
+const STAGES = ["", "received", "routed", "delivered", "failed", "rejected", "duplicate", "ignored", "command"];
 
 export async function auditPage(_me: Me): Promise<HTMLElement> {
   const { days, retention_days } = await api.get<{ days: string[]; retention_days: number }>("/api/admin/audit/days");

@@ -4,6 +4,7 @@ members = [
     "crates/mercury-core",
     "crates/mercury-store",
     "crates/mercury-github",
+    "crates/mercury-vcsstar",
     "crates/mercury-discord",
     "crates/mercury-linkkeys",
     "crates/mercuryd",
@@ -18,6 +19,7 @@ license = "Apache-2.0"
 mercury-core = { path = "crates/mercury-core" }
 mercury-store = { path = "crates/mercury-store" }
 mercury-github = { path = "crates/mercury-github" }
+mercury-vcsstar = { path = "crates/mercury-vcsstar" }
 mercury-discord = { path = "crates/mercury-discord" }
 mercury-linkkeys = { path = "crates/mercury-linkkeys" }
 

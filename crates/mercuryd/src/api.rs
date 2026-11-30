@@ -55,6 +55,10 @@ pub async fn admin_status(State(app): State<AppRef>, Admin(_): Admin) -> Json<Va
             "oauth": oauth::provider(&app, "github").is_some(),
             "webhook_url": config::public_url(&app.store).map(|u| format!("{u}/hooks/github")),
         },
+        "vcsstar": {
+            "webhook_secret": s.vcsstar_webhook_secret.is_some(),
+            "webhook_url": config::public_url(&app.store).map(|u| format!("{u}/hooks/vcsstar")),
+        },
         "discord": {
             "bot_token": s.discord_bot_token.is_some(),
             "oauth": oauth::provider(&app, "discord").is_some(),

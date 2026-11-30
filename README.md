@@ -4,7 +4,7 @@ Mercury is a router for events and notifications. It receives events from
 sources, selects them with rules, and sends formatted messages to
 connectors.
 
-- Sources: GitHub organization webhooks.
+- Sources: GitHub organization webhooks and VCSStar hook endpoints.
 - Connectors: Discord (channel messages and direct messages).
 - Sign-in: LinkKeys only. Each Discord or GitHub account in Mercury links to
   one LinkKeys identity. A sign-in must carry a handle, a display name, and
@@ -33,6 +33,7 @@ for the design and the planned work.
 | `crates/mercury-core` | Events, messages, rules, the router, and the connector contract. No I/O. |
 | `crates/mercury-store` | SQLite store, the audit log, and token sealing. |
 | `crates/mercury-github` | GitHub webhook signature check and event formatting. |
+| `crates/mercury-vcsstar` | VCSStar webhook signature check and event formatting. |
 | `crates/mercury-discord` | Discord connector (REST API). |
 | `crates/mercury-linkkeys` | LinkKeys regular-RP login client. |
 | `crates/mercuryd` | The server, the JSON API, and the admin CLI. |
@@ -87,6 +88,7 @@ turns off its feature. The admin Settings page shows which secrets are set.
 | `SECRET_MERCURY__LINKKEYS_API_KEY` | API key of the LinkKeys application account. |
 | `SECRET_MERCURY__GITHUB_WEBHOOK_SECRET` | Secret of the GitHub organization webhook. |
 | `SECRET_MERCURY__GITHUB_CLIENT_SECRET` | GitHub OAuth client secret (account linking). |
+| `SECRET_MERCURY__VCSSTAR_WEBHOOK_SECRET` | Secret of the VCSStar hook endpoint. |
 | `SECRET_MERCURY__DISCORD_BOT_TOKEN` | Discord bot token (sending). |
 | `SECRET_MERCURY__DISCORD_CLIENT_SECRET` | Discord OAuth client secret (account linking). |
 | `SECRET_MERCURY__TOKEN_KEY` | 32 bytes, base64. Seals provider tokens in the database. The deploy job makes it one time. Do not change it. |
@@ -148,8 +150,9 @@ person who caused an event gets no direct message about it.
 ## Audit log
 
 Mercury writes each step of each event to `audit/YYYY-MM-DD.jsonl` (UTC).
-The stages are `received`, `rejected`, `duplicate`, `routed`, `delivered`,
-`failed`, and `command` (a Discord slash command: the command, the person,
+The stages are `received`, `rejected`, `duplicate`, `ignored` (a mirror
+copy, see `vcsstar.skip_mirrored`), `routed`, `delivered`, `failed`, and
+`command` (a Discord slash command: the command, the person,
 and the channel, with no message text). Mercury deletes files older than 14 days. Only admins can read
 the log (admin page "Audit log", or `GET /api/admin/audit`).
 

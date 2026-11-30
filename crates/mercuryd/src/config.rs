@@ -46,6 +46,7 @@ pub struct Secrets {
     pub linkkeys_api_key: Option<String>,
     pub github_webhook_secret: Option<String>,
     pub github_client_secret: Option<String>,
+    pub vcsstar_webhook_secret: Option<String>,
     pub discord_bot_token: Option<String>,
     pub discord_client_secret: Option<String>,
     /// base64 of 32 bytes; seals provider tokens at rest.
@@ -61,6 +62,10 @@ impl std::fmt::Debug for Secrets {
                 &self.github_webhook_secret.is_some(),
             )
             .field("github_client_secret", &self.github_client_secret.is_some())
+            .field(
+                "vcsstar_webhook_secret",
+                &self.vcsstar_webhook_secret.is_some(),
+            )
             .field("discord_bot_token", &self.discord_bot_token.is_some())
             .field(
                 "discord_client_secret",
@@ -84,6 +89,7 @@ impl Secrets {
             linkkeys_api_key: secret("LINKKEYS_API_KEY"),
             github_webhook_secret: secret("GITHUB_WEBHOOK_SECRET"),
             github_client_secret: secret("GITHUB_CLIENT_SECRET"),
+            vcsstar_webhook_secret: secret("VCSSTAR_WEBHOOK_SECRET"),
             discord_bot_token: secret("DISCORD_BOT_TOKEN"),
             discord_client_secret: secret("DISCORD_CLIENT_SECRET"),
             token_key: secret("TOKEN_KEY"),
@@ -142,6 +148,14 @@ pub const SETTINGS: &[(&str, &str)] = &[
     (
         "github.oauth_scopes",
         "GitHub OAuth scopes (default: read:user)",
+    ),
+    (
+        "vcsstar.skip_mirrored",
+        "true: each item posts once when both webhooks are on. GitHub deliveries about items that VCSStar mirrored to GitHub, and VCSStar events by GitHub shadow identities (github.com), are audited as ignored",
+    ),
+    (
+        "vcsstar.web_url",
+        "VCSStar web origin, for example https://vcs.example.org. Set: VCSStar messages link to the pull request or the repository",
     ),
 ];
 

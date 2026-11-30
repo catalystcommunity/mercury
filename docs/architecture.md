@@ -17,6 +17,11 @@ GitHub org webhook
      normalize to Event { source, kind, scope, actor, participants, message }
      audit "received"
      queue (in memory)
+VCSStar hook endpoint (kind https, content type json)
+  -> POST /hooks/vcsstar
+     verify HMAC (X-Vcsstar-Signature-256), refuse when no secret is set
+     de-duplicate on lane:seq of the event
+     normalize, audit "received", queue
   -> dispatcher
      router::route(event, rules, identity directory)
      audit "routed" (deliveries and skips)
@@ -26,6 +31,40 @@ GitHub org webhook
 
 The webhook reply does not wait for the sends. GitHub waits 10 seconds at
 most for a reply.
+
+## Comments and reviews
+
+| Source | Kind | Message |
+| --- | --- | --- |
+| GitHub | `issue_comment.created` (also `edited`, `deleted`) | Comment on an issue or a pull request, with an excerpt of the text. |
+| GitHub | `pull_request_review_comment.created` | Comment on a line of code in a pull request, with the file and an excerpt. |
+| GitHub | `pull_request_review.submitted` | Review: approved, changes requested, or commented, with an excerpt. |
+| VCSStar | `pull_request_comment.created` (also `edited`, `deleted`) | Comment on a pull request. |
+| VCSStar | `pull_request_review.submitted` | Review of a pull request. |
+
+A VCSStar event does not include the text of the comment or the review, or
+the title of the pull request. The message gives the person, the
+repository, and the number. When the `vcsstar.web_url` setting is set, it
+links to the pull request. `crates/mercury-vcsstar/src/lib.rs` has the full
+kind table.
+
+GitHub sends one `pull_request_review_comment` for each line comment in a
+review, and also one `pull_request_review.submitted`.
+
+### Mirrors
+
+VCSStar can mirror a repository to GitHub in the two directions. When both
+webhooks are on, one comment can come from each source. Set
+`vcsstar.skip_mirrored` to `true` to post each item one time:
+
+- A GitHub delivery about an item that VCSStar wrote to GitHub (its body
+  has a `<!-- vcsstar` marker) is audited as `ignored`.
+- A VCSStar event whose actor is a GitHub shadow identity (domain
+  `github.com`) is audited as `ignored`.
+
+A GitHub person who linked their account in VCSStar has a VCSStar
+identity. VCSStar imports of their GitHub changes are not ignored, so these
+items can post two times.
 
 ## Model (`mercury-core`)
 
@@ -94,6 +133,7 @@ most for a reply.
 | --- | --- |
 | `GET /healthz`, `GET /readyz` | Public. `readyz` fails during a stop. |
 | `POST /hooks/github` | HMAC signature. |
+| `POST /hooks/vcsstar` | HMAC signature. |
 | `GET /discord/linked-roles` (also with `/`) | Session; without one, the sign-in page, which comes back here. |
 | `POST /discord/interactions` (also with `/`) | Ed25519 signature of Discord (`discord.public_key`), timestamp within 5 minutes. |
 
