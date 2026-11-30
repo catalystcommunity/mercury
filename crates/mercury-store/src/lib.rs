@@ -71,6 +71,10 @@ pub struct Principal {
     pub id: String,
     pub identity: LinkKeysIdentity,
     pub display_name: Option<String>,
+    /// Verified `handle` claim at the last sign-in.
+    pub handle: Option<String>,
+    /// Verified `email` claim at the last sign-in.
+    pub email: Option<String>,
     pub is_admin: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -154,7 +158,17 @@ type PrincipalRow = (
     bool,
     String,
     Option<String>,
+    Option<String>,
+    Option<String>,
 );
+
+/// Profile data from a verified sign-in. `None` keeps the stored value.
+#[derive(Debug, Clone, Default)]
+pub struct Profile<'a> {
+    pub display_name: Option<&'a str>,
+    pub handle: Option<&'a str>,
+    pub email: Option<&'a str>,
+}
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -226,19 +240,29 @@ impl Store {
     pub fn upsert_principal(
         &self,
         identity: &LinkKeysIdentity,
-        display_name: Option<&str>,
+        profile: &Profile<'_>,
     ) -> Result<Principal> {
         let domain = identity.domain.to_ascii_lowercase();
         let t = ts(now());
         {
             let c = self.c();
             c.execute(
-                "INSERT INTO principals (id, domain, user_id, display_name, is_admin, created_at, last_login_at)
-                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)
+                "INSERT INTO principals (id, domain, user_id, display_name, handle, email, is_admin, created_at, last_login_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7)
                  ON CONFLICT(domain, user_id) DO UPDATE SET
                    display_name = COALESCE(excluded.display_name, principals.display_name),
+                   handle = COALESCE(excluded.handle, principals.handle),
+                   email = COALESCE(excluded.email, principals.email),
                    last_login_at = excluded.last_login_at",
-                params![uuid::Uuid::now_v7().to_string(), domain, identity.user_id, display_name, t],
+                params![
+                    uuid::Uuid::now_v7().to_string(),
+                    domain,
+                    identity.user_id,
+                    profile.display_name,
+                    profile.handle,
+                    profile.email,
+                    t
+                ],
             )?;
         }
         self.principal_by_identity(&domain, &identity.user_id)?
@@ -254,16 +278,20 @@ impl Store {
             r.get(4)?,
             r.get(5)?,
             r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
         ))
     }
 
     fn to_principal(
-        (id, domain, user_id, display_name, is_admin, created, last): PrincipalRow,
+        (id, domain, user_id, display_name, is_admin, created, last, handle, email): PrincipalRow,
     ) -> Result<Principal> {
         Ok(Principal {
             id,
             identity: LinkKeysIdentity { domain, user_id },
             display_name,
+            handle,
+            email,
             is_admin,
             created_at: parse_ts(&created)?,
             last_login_at: last.as_deref().map(parse_ts).transpose()?,
@@ -271,7 +299,7 @@ impl Store {
     }
 
     const PRINCIPAL_COLS: &'static str =
-        "id, domain, user_id, display_name, is_admin, created_at, last_login_at";
+        "id, domain, user_id, display_name, is_admin, created_at, last_login_at, handle, email";
 
     pub fn principal(&self, id: &str) -> Result<Option<Principal>> {
         let row = self
@@ -324,28 +352,80 @@ impl Store {
         Ok(())
     }
 
-    /// Admin grants for identities that have not signed in yet. A grant
-    /// applies at the first login of that identity.
-    pub fn add_admin_grant(&self, domain: &str, user_id: &str) -> Result<()> {
+    /// Admin grant for an identity that may not have signed in yet.
+    /// `subject` is the LinkKeys user ID, the verified email, or the
+    /// verified handle. A grant applies at the next sign-in of that
+    /// identity.
+    pub fn add_admin_grant(&self, domain: &str, subject: &str) -> Result<()> {
         let domain = domain.to_ascii_lowercase();
+        let subject = subject.trim();
         self.c().execute(
             "INSERT OR IGNORE INTO admin_grants (domain, user_id, created_at) VALUES (?1, ?2, ?3)",
-            params![domain, user_id, ts(now())],
+            params![domain, subject, ts(now())],
         )?;
+        // An identity that signed in already gets admin now. An email or
+        // handle grant waits for a sign-in, so that the claim is verified
+        // at that time.
         self.c().execute(
             "UPDATE principals SET is_admin = 1 WHERE domain = ?1 AND user_id = ?2",
-            params![domain, user_id],
+            params![domain, subject],
         )?;
         Ok(())
     }
 
-    /// Apply a pending admin grant to a principal after login.
-    pub fn apply_admin_grant(&self, p: &Principal) -> Result<bool> {
+    /// Remove an admin grant that has not applied yet, or the pinned grant
+    /// of a user ID. It does not remove the admin role of a principal (use
+    /// [`Store::set_admin`]). Returns whether a grant was removed.
+    pub fn remove_admin_grant(&self, domain: &str, subject: &str) -> Result<bool> {
         let n = self.c().execute(
-            "UPDATE principals SET is_admin = 1
-             WHERE id = ?1 AND EXISTS (SELECT 1 FROM admin_grants WHERE domain = ?2 AND user_id = ?3)",
-            params![p.id, p.identity.domain, p.identity.user_id],
+            "DELETE FROM admin_grants WHERE domain = ?1 AND lower(user_id) = lower(?2)",
+            params![domain.to_ascii_lowercase(), subject.trim()],
         )?;
+        Ok(n > 0)
+    }
+
+    /// Apply a pending admin grant to a principal after login. A grant by
+    /// email or handle matches the verified claims of this sign-in (case
+    /// does not matter), then is pinned to the user ID: a later owner of a
+    /// released handle or address gets nothing.
+    pub fn apply_admin_grant(&self, p: &Principal) -> Result<bool> {
+        let mut c = self.c();
+        let tx = c.transaction()?;
+        let domain = &p.identity.domain;
+        let uid = &p.identity.user_id;
+        let by_id: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM admin_grants WHERE domain = ?1 AND user_id = ?2)",
+            params![domain, uid],
+            |r| r.get(0),
+        )?;
+        let claims: Vec<String> = [p.email.as_deref(), p.handle.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(|v| v.trim().to_lowercase())
+            .filter(|v| !v.is_empty())
+            .collect();
+        let mut by_claim = false;
+        if !by_id {
+            for v in &claims {
+                let n = tx.execute(
+                    "DELETE FROM admin_grants WHERE domain = ?1 AND lower(user_id) = ?2",
+                    params![domain, v],
+                )?;
+                by_claim |= n > 0;
+            }
+            if by_claim {
+                tx.execute(
+                    "INSERT OR IGNORE INTO admin_grants (domain, user_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![domain, uid, ts(now())],
+                )?;
+            }
+        }
+        let n = if by_id || by_claim {
+            tx.execute("UPDATE principals SET is_admin = 1 WHERE id = ?1", [&p.id])?
+        } else {
+            0
+        };
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -722,12 +802,20 @@ mod tests {
     #[test]
     fn principals_links_and_directory() {
         let s = Store::open_in_memory().unwrap();
-        let a = s.upsert_principal(&id("u1"), Some("Alice")).unwrap();
+        let a = s
+            .upsert_principal(
+                &id("u1"),
+                &Profile {
+                    display_name: Some("Alice"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert_eq!(a.identity.domain, "example.com");
-        let again = s.upsert_principal(&id("u1"), None).unwrap();
+        let again = s.upsert_principal(&id("u1"), &Profile::default()).unwrap();
         assert_eq!(a.id, again.id);
         assert_eq!(again.display_name.as_deref(), Some("Alice"));
-        let b = s.upsert_principal(&id("u2"), None).unwrap();
+        let b = s.upsert_principal(&id("u2"), &Profile::default()).unwrap();
 
         let gh = ExternalAccount {
             provider: "github".into(),
@@ -757,12 +845,54 @@ mod tests {
     fn admin_grant_before_first_login() {
         let s = Store::open_in_memory().unwrap();
         s.add_admin_grant("EXAMPLE.com", "u1").unwrap();
-        let p = s.upsert_principal(&id("u1"), None).unwrap();
+        let p = s.upsert_principal(&id("u1"), &Profile::default()).unwrap();
         assert!(!p.is_admin);
         assert!(s.apply_admin_grant(&p).unwrap());
         assert!(s.principal(&p.id).unwrap().unwrap().is_admin);
-        let q = s.upsert_principal(&id("u2"), None).unwrap();
+        let q = s.upsert_principal(&id("u2"), &Profile::default()).unwrap();
         assert!(!s.apply_admin_grant(&q).unwrap());
+    }
+
+    #[test]
+    fn admin_grant_by_claim_is_pinned_at_first_use() {
+        let s = Store::open_in_memory().unwrap();
+        s.add_admin_grant("example.com", "Alice@Example.com")
+            .unwrap();
+        s.add_admin_grant("example.com", "alicesmith").unwrap();
+        let alice = Profile {
+            handle: Some("AliceSmith"),
+            email: Some("alice@example.com"),
+            ..Default::default()
+        };
+        let p = s.upsert_principal(&id("u1"), &alice).unwrap();
+        assert_eq!(p.handle.as_deref(), Some("AliceSmith"));
+        assert!(s.apply_admin_grant(&p).unwrap());
+        assert!(s.principal(&p.id).unwrap().unwrap().is_admin);
+        // A later owner of the same handle and address gets no admin: both
+        // grants now name the user ID.
+        let q = s.upsert_principal(&id("u2"), &alice).unwrap();
+        assert!(!s.apply_admin_grant(&q).unwrap());
+        // The pinned grant still applies to the first user.
+        assert!(s.apply_admin_grant(&p).unwrap());
+        // No claims: no match. A grant at another domain: no match.
+        let r = s.upsert_principal(&id("u3"), &Profile::default()).unwrap();
+        assert!(!s.apply_admin_grant(&r).unwrap());
+        // A removed grant does not apply.
+        s.add_admin_grant("example.com", "Ann").unwrap();
+        assert!(s.remove_admin_grant("EXAMPLE.com", "ann").unwrap());
+        let ann_h = Profile {
+            handle: Some("ann"),
+            ..Default::default()
+        };
+        let x = s.upsert_principal(&id("u5"), &ann_h).unwrap();
+        assert!(!s.apply_admin_grant(&x).unwrap());
+        s.add_admin_grant("other.com", "ann@example.com").unwrap();
+        let ann = Profile {
+            email: Some("ann@example.com"),
+            ..Default::default()
+        };
+        let a = s.upsert_principal(&id("u4"), &ann).unwrap();
+        assert!(!s.apply_admin_grant(&a).unwrap());
     }
 
     #[test]
@@ -791,7 +921,7 @@ mod tests {
     #[test]
     fn sessions_rules_settings_dedupe() {
         let s = Store::open_in_memory().unwrap();
-        let p = s.upsert_principal(&id("u1"), None).unwrap();
+        let p = s.upsert_principal(&id("u1"), &Profile::default()).unwrap();
         let tok = s.create_session(&p.id, time::Duration::hours(1)).unwrap();
         assert_eq!(s.session_principal(&tok).unwrap().unwrap().id, p.id);
         s.delete_session(&tok).unwrap();

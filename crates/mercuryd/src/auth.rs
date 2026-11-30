@@ -6,14 +6,16 @@
 //!    redirect to the IDP of the domain.
 //! 2. The IDP redirects to `/auth/linkkeys/callback?state=..&encrypted_token=..`.
 //!    Take the pending state (single use), check the browser binding, have
-//!    the RP decrypt and verify, check the assertion, and make a session.
+//!    the RP decrypt and verify, check the assertion, fetch the required
+//!    claims (handle, display name, email, each verified by the home
+//!    domain), and make a session.
 
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use mercury_core::LinkKeysIdentity;
 use mercury_linkkeys::{RpConfig, TcpRpCaller};
-use mercury_store::{random_token, token_hash, PendingFlow};
+use mercury_store::{random_token, token_hash, PendingFlow, Profile};
 use serde::Deserialize;
 
 use crate::config;
@@ -44,6 +46,19 @@ fn domain_allowed(app: &AppRef, domain: &str) -> bool {
 #[derive(Deserialize)]
 pub struct StartQuery {
     login: String,
+    /// A local path to open after the sign-in.
+    return_to: Option<String>,
+}
+
+/// A path on this origin, or nothing: never a redirect to another site.
+pub(crate) fn local_path(p: Option<&str>) -> Option<String> {
+    let p = p?.trim();
+    let ok = p.starts_with('/')
+        && !p.starts_with("//")
+        && !p.starts_with("/\\")
+        && p.len() <= 512
+        && !p.chars().any(|c| c.is_control() || c == '\\');
+    ok.then(|| p.to_string())
 }
 
 pub async fn start(State(app): State<AppRef>, Query(q): Query<StartQuery>) -> Response {
@@ -103,7 +118,7 @@ pub async fn start(State(app): State<AppRef>, Query(q): Query<StartQuery>) -> Re
         nonce: Some(nonce),
         domain: Some(domain),
         principal_id: None,
-        return_to: None,
+        return_to: local_path(q.return_to.as_deref()),
         expires_at: mercury_store::now() + FLOW_TTL,
     };
     if let Err(e) = app.store.put_pending(&state, &flow) {
@@ -174,13 +189,22 @@ pub async fn callback(
     let verified = tokio::task::spawn_blocking(move || {
         let caller = TcpRpCaller::new(&cfg)?;
         let rp = mercury_linkkeys::Rp { caller: &caller };
-        mercury_linkkeys::complete_login(&rp, &cfg, &token, &domain, &nonce)
+        let api_base = mercury_linkkeys::browser_base(&domain);
+        mercury_linkkeys::complete_login(&rp, &cfg, &token, &domain, &nonce, &api_base)
     })
     .await;
     let login = match verified {
         Ok(Ok(l)) => l,
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "linkkeys login refused");
+            if matches!(&e, mercury_linkkeys::LoginError::Refused(m) if m.starts_with("required_claim_unverified"))
+                || matches!(&e, mercury_linkkeys::LoginError::Invalid(m) if m.starts_with("no verified"))
+            {
+                return back_to_ui(
+                    "error",
+                    "Mercury needs a handle, a display name, and an email address that your home domain has verified. Add them to your LinkKeys account, then sign in again.",
+                );
+            }
             return back_to_ui("error", "LinkKeys did not verify the sign-in");
         }
         Err(e) => {
@@ -199,7 +223,14 @@ pub async fn callback(
     };
     let session = app
         .store
-        .upsert_principal(&identity, login.display_name.as_deref())
+        .upsert_principal(
+            &identity,
+            &Profile {
+                display_name: Some(&login.display_name),
+                handle: Some(&login.handle),
+                email: Some(&login.email),
+            },
+        )
         .and_then(|p| {
             if app.store.apply_admin_grant(&p)? {
                 tracing::info!(principal = %p.id, "admin grant applied at first login");
@@ -214,7 +245,7 @@ pub async fn callback(
         }
     };
     let secure = app.secure_cookies();
-    let mut resp = redirect("/");
+    let mut resp = redirect(flow.return_to.as_deref().unwrap_or("/"));
     let h = resp.headers_mut();
     h.append(
         header::SET_COOKIE,

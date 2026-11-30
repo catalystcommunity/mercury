@@ -27,8 +27,10 @@ Path `catalystcommunity/mercury`:
 The job also reads `catalystcommunity/registry:user`, `:password`, and
 `catalystcommunity/k8s:kubeconfig`.
 
-An empty value turns off its feature. Make each key before the first run,
-also with an empty or placeholder value.
+Make each key before the first run. The job stops when a key is missing,
+and the store cannot hold an empty value. For a secret that you do not have
+yet, set the value `unset`. The job then leaves it out, and its feature
+stays off.
 
 The job makes `SECRET_MERCURY__TOKEN_KEY` one time, in the Secret
 `mercury-token-key`. Do not delete that Secret: a new key makes the stored
@@ -83,6 +85,18 @@ bootstrap settings `linkkeys.rp_address`, `linkkeys.rp_fingerprints`, and
   application ID in the `discord.client_id` setting and the client secret in
   `discord-client-secret`.
 - A person must share a server with the bot to get a DM from it.
+- Client secret: on the "OAuth2" page of the application, under "Client
+  information", select "Reset Secret". Discord shows the secret one time.
+  Put it in `discord-client-secret`. Account linking and Linked Roles need
+  it.
+- Linked Roles Verification URL (page "General Information"):
+  `<public_url>/discord/linked-roles/`. The OAuth2 redirect above must also
+  be set.
+- Interactions endpoint URL: `<public_url>/discord/interactions/`. Put the
+  application public key in the `discord.public_key` setting before you
+  save the URL: Discord sends a signed test request. Mercury registers the
+  slash commands at each start when the bot token and `discord.client_id`
+  are set.
 - Terms of Service URL: `<public_url>/terms.html`. Privacy Policy URL:
   `<public_url>/privacy.html`. The files are in `ui/public/`. Deploy them
   before you set the URLs.

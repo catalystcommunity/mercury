@@ -26,6 +26,8 @@ pub struct Endpoints {
     pub discord_authorize: String,
     pub discord_token: String,
     pub discord_user: String,
+    /// Discord REST base, for the role connection (user token).
+    pub discord_api: String,
     pub github_authorize: String,
     pub github_token: String,
     pub github_user: String,
@@ -37,6 +39,7 @@ impl Default for Endpoints {
             discord_authorize: "https://discord.com/oauth2/authorize".into(),
             discord_token: "https://discord.com/api/oauth2/token".into(),
             discord_user: "https://discord.com/api/v10/users/@me".into(),
+            discord_api: mercury_discord::API_BASE.into(),
             github_authorize: "https://github.com/login/oauth/authorize".into(),
             github_token: "https://github.com/login/oauth/access_token".into(),
             github_user: "https://api.github.com/user".into(),
@@ -99,6 +102,10 @@ fn redirect_uri(public: &str, provider: &str) -> String {
     format!("{public}/auth/link/{provider}/callback")
 }
 
+/// The `return_to` mark of a link flow that also sets the Discord role
+/// connection (Linked Roles).
+pub const LINKED_ROLES: &str = "discord:linked-roles";
+
 pub async fn start(
     State(app): State<AppRef>,
     session: Result<Session, crate::web::ApiError>,
@@ -107,15 +114,32 @@ pub async fn start(
     let Ok(Session(principal)) = session else {
         return back_to_ui("error", "Sign in with LinkKeys first");
     };
+    begin(&app, &principal, &key, None)
+}
+
+/// Start a link flow for the signed-in principal. With `purpose`
+/// [`LINKED_ROLES`], Discord also grants the role connection scope.
+pub fn begin(
+    app: &AppRef,
+    principal: &mercury_store::Principal,
+    key: &str,
+    purpose: Option<&str>,
+) -> Response {
     let Some(public) = config::public_url(&app.store) else {
         return back_to_ui("error", "Mercury has no public_url setting");
     };
-    let Some(p) = provider(&app, &key) else {
+    let Some(mut p) = provider(app, key) else {
         return back_to_ui(
             "error",
             &format!("Linking {key} accounts is not configured"),
         );
     };
+    if purpose == Some(LINKED_ROLES) {
+        let scope = mercury_discord::linked_roles::SCOPE;
+        if !p.scopes.split_whitespace().any(|s| s == scope) {
+            p.scopes = format!("{} {scope}", p.scopes);
+        }
+    }
     let state = random_token();
     let binding = random_token();
     let flow = PendingFlow {
@@ -124,7 +148,7 @@ pub async fn start(
         nonce: None,
         domain: None,
         principal_id: Some(principal.id.clone()),
-        return_to: None,
+        return_to: purpose.map(str::to_string),
         expires_at: mercury_store::now() + FLOW_TTL,
     };
     if let Err(e) = app.store.put_pending(&state, &flow) {
@@ -260,7 +284,24 @@ pub async fn callback(
         sealed.as_deref(),
     );
     let secure = app.secure_cookies();
+    let linked_roles = key == "discord" && flow.return_to.as_deref() == Some(LINKED_ROLES);
     let mut resp = match result {
+        Ok(_) if linked_roles => match set_role_connection(&app, &p, &principal, &access).await {
+            Ok(()) => back_to_ui(
+                "notice",
+                &format!(
+                    "Linked Discord account {}. Discord now shows your verified LinkKeys identity. You can go back to Discord.",
+                    user.1
+                ),
+            ),
+            Err(e) => {
+                tracing::warn!(error = %e, "discord role connection failed");
+                back_to_ui(
+                    "error",
+                    &format!("Linked Discord account {}, but Discord did not take the role connection. Try again from Discord.", user.1),
+                )
+            }
+        },
         Ok(_) => back_to_ui("notice", &format!("Linked {key} account {}", user.1)),
         Err(mercury_store::StoreError::Conflict(m)) => back_to_ui("error", &m),
         Err(e) => {
@@ -271,6 +312,47 @@ pub async fn callback(
     resp.headers_mut()
         .append(header::SET_COOKIE, clear_cookie(FLOW_COOKIE, secure));
     resp
+}
+
+/// Set the Linked Roles connection of the person, with their token.
+async fn set_role_connection(
+    app: &AppRef,
+    p: &Provider,
+    principal: &mercury_store::Principal,
+    access: &str,
+) -> anyhow::Result<()> {
+    let name = format!(
+        "{}@{}",
+        principal
+            .handle
+            .as_deref()
+            .unwrap_or(&principal.identity.user_id),
+        principal.identity.domain
+    );
+    let url = format!(
+        "{}/users/@me/applications/{}/role-connection",
+        app.oauth_endpoints.discord_api.trim_end_matches('/'),
+        p.client_id
+    );
+    let resp = app
+        .http
+        .put(&url)
+        .bearer_auth(access)
+        .json(&mercury_discord::linked_roles::connection(&name))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body: String = resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .chars()
+            .take(300)
+            .collect();
+        anyhow::bail!("role-connection {status}: {body}");
+    }
+    Ok(())
 }
 
 async fn exchange(app: &AppRef, p: &Provider, public: &str, code: &str) -> anyhow::Result<Value> {

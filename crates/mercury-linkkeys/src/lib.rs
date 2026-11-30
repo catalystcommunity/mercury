@@ -23,8 +23,8 @@ use csilgen_transport::rpc::RpcClient;
 use liblinkkeys::generated::types as lk;
 use liblinkkeys::generated::{
     decode_rp_decrypt_response, decode_rp_error, decode_rp_sign_response,
-    decode_rp_verify_response, encode_rp_decrypt_request, encode_rp_sign_request,
-    encode_rp_verify_request,
+    decode_rp_verify_response, decode_user_info, encode_rp_decrypt_request, encode_rp_sign_request,
+    encode_rp_user_info_request, encode_rp_verify_request,
 };
 
 pub use liblinkkeys::identity_input::{parse_identity_input, IdentityInput};
@@ -172,13 +172,13 @@ impl Rp<'_> {
     }
 
     pub fn sign_request(&self, callback_url: &str, nonce: &str) -> Result<String, LoginError> {
-        // Mercury needs only the identity (domain and user ID) and the
-        // display name in the assertion, so it asks for no claims and does
-        // not call userinfo-fetch.
+        // A sign-in needs each claim in REQUIRED_CLAIMS, verified by the
+        // home domain. The RP refuses the login at userinfo-fetch when one
+        // is not verified (`required_claim_unverified`).
         let req = lk::RpSignRequest {
             callback_url: callback_url.to_string(),
             nonce: nonce.to_string(),
-            requested_claims: None,
+            requested_claims: Some(claim_request()),
             authentication_requirements: None,
             flow_context: None,
         };
@@ -202,6 +202,27 @@ impl Rp<'_> {
             .signed_assertion)
     }
 
+    /// Fetch the claims of the user from their IDP. `token` is the signed
+    /// assertion from `decrypt-token`; `api_base` is the https base of the
+    /// user's IDP.
+    pub fn userinfo(
+        &self,
+        token: &str,
+        api_base: &str,
+        domain: &str,
+    ) -> Result<lk::UserInfo, LoginError> {
+        let req = lk::RpUserInfoRequest {
+            token: token.to_string(),
+            api_base: api_base.to_string(),
+            domain: domain.to_string(),
+        };
+        let payload = encode_rp_user_info_request(&req)
+            .map_err(|e| LoginError::Protocol(format!("{e:?}")))?;
+        let bytes = self.call("userinfo-fetch", payload)?;
+        decode_user_info(&bytes)
+            .map_err(|e| LoginError::Protocol(format!("userinfo-fetch decode: {e:?}")))
+    }
+
     pub fn verify_assertion(
         &self,
         signed_assertion: &str,
@@ -219,41 +240,104 @@ impl Rp<'_> {
     }
 }
 
+/// The claims that each sign-in must carry, each verified by the home
+/// domain of the person.
+pub const REQUIRED_CLAIMS: [(&str, lk::ClaimValueType); 3] = [
+    ("handle", lk::ClaimValueType::Text),
+    ("display_name", lk::ClaimValueType::Text),
+    ("email", lk::ClaimValueType::Email),
+];
+
+fn claim_request() -> lk::ClaimRequest {
+    lk::ClaimRequest {
+        required: REQUIRED_CLAIMS
+            .iter()
+            .map(|(t, d)| lk::RequestedClaim {
+                claim_type: (*t).to_string(),
+                datatype: *d,
+                verified_by: Some(lk::VerifyingParty::HomeDomain),
+            })
+            .collect(),
+        optional: vec![],
+    }
+}
+
 /// A completed, verified login.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedLogin {
     pub domain: String,
     pub user_id: String,
-    pub display_name: Option<String>,
+    pub handle: String,
+    pub display_name: String,
+    pub email: String,
+}
+
+/// The current value of one claim type about `user_id`. The RP has already
+/// removed claims that the home domain did not verify; this checks the
+/// subject and the times again, and that the value is text.
+fn claim_value(
+    claims: &[lk::Claim],
+    claim_type: &str,
+    user_id: &str,
+    now: time::OffsetDateTime,
+) -> Option<String> {
+    claims
+        .iter()
+        .filter(|c| c.claim_type == claim_type && c.user_id == user_id)
+        .filter(|c| c.revoked_at.is_none() && c.expires_at.is_none_or(|e| e > now))
+        .filter_map(|c| String::from_utf8(c.claim_value.clone()).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+}
+
+/// Check the userinfo reply against the verified assertion and take the
+/// required claims from it.
+pub fn login_from_userinfo(
+    info: &lk::UserInfo,
+    domain: &str,
+    user_id: &str,
+    now: time::OffsetDateTime,
+) -> Result<VerifiedLogin, LoginError> {
+    if info.user_id != user_id || !info.domain.eq_ignore_ascii_case(domain) {
+        return Err(LoginError::Invalid(
+            "userinfo is not about the signed-in user",
+        ));
+    }
+    let get = |t: &str| claim_value(&info.claims, t, user_id, now);
+    let handle = get("handle").ok_or(LoginError::Invalid("no verified handle claim"))?;
+    let display_name =
+        get("display_name").ok_or(LoginError::Invalid("no verified display_name claim"))?;
+    let email = get("email").ok_or(LoginError::Invalid("no verified email claim"))?;
+    Ok(VerifiedLogin {
+        domain: domain.to_ascii_lowercase(),
+        user_id: user_id.to_string(),
+        handle,
+        display_name,
+        email,
+    })
 }
 
 /// Finish a login: decrypt the token, have the RP verify the assertion
-/// against the keys of `expected_domain`, then check the fields that the
-/// RP does not check.
+/// against the keys of `expected_domain`, check the fields that the RP does
+/// not check, then fetch the required claims from the IDP at `api_base`.
 pub fn complete_login(
     rp: &Rp<'_>,
     cfg: &RpConfig,
     encrypted_token: &str,
     expected_domain: &str,
     nonce: &str,
+    api_base: &str,
 ) -> Result<VerifiedLogin, LoginError> {
     let signed = rp.decrypt_token(encrypted_token)?;
     let verified = rp.verify_assertion(&signed, expected_domain)?;
     if !verified.verified {
         return Err(LoginError::Invalid("the RP did not verify the assertion"));
     }
-    check_assertion(
-        &verified.assertion,
-        expected_domain,
-        cfg,
-        nonce,
-        time::OffsetDateTime::now_utc(),
-    )?;
-    Ok(VerifiedLogin {
-        domain: verified.assertion.domain.to_ascii_lowercase(),
-        user_id: verified.assertion.user_id,
-        display_name: verified.assertion.display_name,
-    })
+    let now = time::OffsetDateTime::now_utc();
+    check_assertion(&verified.assertion, expected_domain, cfg, nonce, now)?;
+    let a = &verified.assertion;
+    let info = rp.userinfo(&signed, api_base, &a.domain)?;
+    login_from_userinfo(&info, &a.domain, &a.user_id, now)
 }
 
 /// Checks that Mercury makes itself: `verify_assertion` checks only the
@@ -386,7 +470,7 @@ pub fn urlencode(s: &str) -> String {
 mod tests {
     use super::*;
     use liblinkkeys::generated::{
-        encode_rp_decrypt_response, encode_rp_error, encode_rp_verify_response,
+        encode_rp_decrypt_response, encode_rp_error, encode_rp_verify_response, encode_user_info,
     };
     use std::sync::Mutex;
 
@@ -437,7 +521,82 @@ mod tests {
         assert!(check_assertion(&a, "example.com", &c, "n", now).is_err());
     }
 
-    /// A fake RP that answers decrypt and verify, and records the ops.
+    fn claim(t: &str, v: &str, user: &str) -> lk::Claim {
+        let now = time::OffsetDateTime::now_utc();
+        lk::Claim {
+            claim_id: format!("c-{t}"),
+            user_id: user.into(),
+            claim_type: t.into(),
+            claim_value: v.as_bytes().to_vec(),
+            signatures: vec![],
+            attested_at: now,
+            created_at: now,
+            expires_at: None,
+            revoked_at: None,
+        }
+    }
+
+    fn userinfo(claims: Vec<lk::Claim>) -> lk::UserInfo {
+        lk::UserInfo {
+            user_id: "u-1".into(),
+            domain: "example.com".into(),
+            display_name: "Alice".into(),
+            claims,
+        }
+    }
+
+    fn all_claims() -> Vec<lk::Claim> {
+        vec![
+            claim("handle", "Alice", "u-1"),
+            claim("display_name", "Alice A.", "u-1"),
+            claim("email", "alice@example.com", "u-1"),
+        ]
+    }
+
+    #[test]
+    fn sign_request_requires_verified_claims() {
+        let r = claim_request();
+        let types: Vec<_> = r.required.iter().map(|c| c.claim_type.as_str()).collect();
+        assert_eq!(types, ["handle", "display_name", "email"]);
+        assert!(r
+            .required
+            .iter()
+            .all(|c| c.verified_by == Some(lk::VerifyingParty::HomeDomain)));
+    }
+
+    #[test]
+    fn userinfo_claim_checks() {
+        let now = time::OffsetDateTime::now_utc();
+        let v = login_from_userinfo(&userinfo(all_claims()), "example.com", "u-1", now).unwrap();
+        assert_eq!(v.handle, "Alice");
+        assert_eq!(v.display_name, "Alice A.");
+        assert_eq!(v.email, "alice@example.com");
+
+        // Each claim is required.
+        for missing in ["handle", "display_name", "email"] {
+            let c = all_claims()
+                .into_iter()
+                .filter(|c| c.claim_type != missing)
+                .collect();
+            assert!(login_from_userinfo(&userinfo(c), "example.com", "u-1", now).is_err());
+        }
+        // A claim about another user, a revoked claim, an expired claim.
+        let mut c = all_claims();
+        c[2] = claim("email", "x@example.com", "u-2");
+        assert!(login_from_userinfo(&userinfo(c), "example.com", "u-1", now).is_err());
+        let mut c = all_claims();
+        c[0].revoked_at = Some(now);
+        assert!(login_from_userinfo(&userinfo(c), "example.com", "u-1", now).is_err());
+        let mut c = all_claims();
+        c[1].expires_at = Some(now - time::Duration::minutes(1));
+        assert!(login_from_userinfo(&userinfo(c), "example.com", "u-1", now).is_err());
+        // Userinfo about another user or domain.
+        assert!(login_from_userinfo(&userinfo(all_claims()), "example.com", "u-9", now).is_err());
+        assert!(login_from_userinfo(&userinfo(all_claims()), "other.com", "u-1", now).is_err());
+    }
+
+    /// A fake RP that answers decrypt, verify, and userinfo, and records
+    /// the ops.
     struct Fake {
         verified: bool,
         error: bool,
@@ -474,6 +633,10 @@ mod tests {
                     })
                     .unwrap(),
                 )),
+                "userinfo-fetch" => Ok((
+                    Some("UserInfo".into()),
+                    encode_user_info(&userinfo(all_claims())).unwrap(),
+                )),
                 other => panic!("unexpected op {other}"),
             }
         }
@@ -487,12 +650,12 @@ mod tests {
             ops: Mutex::new(vec![]),
         };
         let rp = Rp { caller: &fake };
-        let v = complete_login(&rp, &cfg(), "tok", "example.com", "n").unwrap();
+        let v = complete_login(&rp, &cfg(), "tok", "example.com", "n", "https://idp").unwrap();
         assert_eq!(v.domain, "example.com");
         assert_eq!(v.user_id, "u-1");
         assert_eq!(
             *fake.ops.lock().unwrap(),
-            vec!["decrypt-token", "verify-assertion"]
+            vec!["decrypt-token", "verify-assertion", "userinfo-fetch"]
         );
 
         let unverified = Fake {
@@ -507,7 +670,8 @@ mod tests {
             &cfg(),
             "tok",
             "example.com",
-            "n"
+            "n",
+            "https://idp"
         )
         .is_err());
 
@@ -516,8 +680,15 @@ mod tests {
             error: true,
             ops: Mutex::new(vec![]),
         };
-        let err = complete_login(&Rp { caller: &refused }, &cfg(), "tok", "example.com", "n")
-            .unwrap_err();
+        let err = complete_login(
+            &Rp { caller: &refused },
+            &cfg(),
+            "tok",
+            "example.com",
+            "n",
+            "https://idp",
+        )
+        .unwrap_err();
         assert!(matches!(err, LoginError::Refused(_)), "{err}");
     }
 

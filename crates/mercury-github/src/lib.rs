@@ -71,6 +71,17 @@ pub fn normalize(
         {
             "pull_request.merged".to_string()
         }
+        // A finished run that failed is its own kind, so a rule can select
+        // failures only.
+        ("workflow_run", Some("completed"))
+            if matches!(
+                v.pointer("/workflow_run/conclusion")
+                    .and_then(Value::as_str),
+                Some("failure" | "timed_out" | "startup_failure")
+            ) =>
+        {
+            "workflow_run.failed".to_string()
+        }
         (name, Some(action)) => format!("{name}.{action}"),
         (name, None) => name.to_string(),
     };
@@ -242,6 +253,25 @@ mod tests {
             normalize("pull_request", None, body).unwrap().kind,
             "pull_request.merged"
         );
+    }
+
+    #[test]
+    fn failed_run_is_its_own_kind() {
+        let run = |c: &str| {
+            format!(
+                r#"{{"action":"completed","workflow_run":{{"name":"ci","conclusion":"{c}","html_url":"https://github.com/o/r/actions/runs/1","head_branch":"main"}},
+                "repository":{{"full_name":"o/r"}},"sender":{{"id":1,"login":"a"}}}}"#
+            )
+        };
+        let kind = |c: &str| {
+            normalize("workflow_run", None, run(c).as_bytes())
+                .unwrap()
+                .kind
+        };
+        assert_eq!(kind("failure"), "workflow_run.failed");
+        assert_eq!(kind("timed_out"), "workflow_run.failed");
+        assert_eq!(kind("success"), "workflow_run.completed");
+        assert_eq!(kind("cancelled"), "workflow_run.completed");
     }
 
     #[test]

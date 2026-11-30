@@ -7,7 +7,12 @@ connectors.
 - Sources: GitHub organization webhooks.
 - Connectors: Discord (channel messages and direct messages).
 - Sign-in: LinkKeys only. Each Discord or GitHub account in Mercury links to
-  one LinkKeys identity.
+  one LinkKeys identity. A sign-in must carry a handle, a display name, and
+  an email address that the home domain of the person verified.
+- Discord slash command: `/catalyst channels` shows the channels that
+  Mercury posts to.
+- Discord Linked Roles: a server can give a role to each person with a
+  verified LinkKeys identity (metadata `linkkeys_verified`).
 
 Mercury is a prototype. Read [docs/architecture.md](docs/architecture.md)
 for the design and the planned work.
@@ -107,11 +112,13 @@ after each rollout.
 ### Admins
 
 An admin can read the audit log and change rules and settings. To make the
-first admin, add a grant for the LinkKeys identity. The grant applies at the
-first sign-in of that identity:
+first admin, add a grant for the LinkKeys identity. Give the user ID, the
+verified email, or the verified handle. The grant applies at the next
+sign-in of that identity. An email or handle grant then changes to the user
+ID, so a later owner of the same address or handle does not get admin:
 
 ```sh
-mercuryd admin grant example.org <linkkeys user id>
+mercuryd admin grant example.org <linkkeys user id, email, or handle>
 mercuryd admin list
 ```
 
@@ -124,7 +131,8 @@ Patterns use `*` and `?`, and do not use case.
 
 - Event kinds are `<event>.<action>`, for example `pull_request.opened`,
   `issues.closed`, and `release.published`. A merged pull request is
-  `pull_request.merged`. An event with no action is its name, for example
+  `pull_request.merged`. A workflow run that failed is
+  `workflow_run.failed` (other finished runs are `workflow_run.completed`). An event with no action is its name, for example
   `push`.
 - The scope is the repository, for example `catalystcommunity/mercury`.
 - Targets:
@@ -141,7 +149,8 @@ person who caused an event gets no direct message about it.
 
 Mercury writes each step of each event to `audit/YYYY-MM-DD.jsonl` (UTC).
 The stages are `received`, `rejected`, `duplicate`, `routed`, `delivered`,
-and `failed`. Mercury deletes files older than 14 days. Only admins can read
+`failed`, and `command` (a Discord slash command: the command, the person,
+and the channel, with no message text). Mercury deletes files older than 14 days. Only admins can read
 the log (admin page "Audit log", or `GET /api/admin/audit`).
 
 ## Deploy

@@ -4,7 +4,7 @@ import "./styles.css";
 import { defineControls } from "@catalystcommunity/controls";
 import { api, ApiError, type Me } from "./api";
 import { h, notify } from "./dom";
-import { accountPage, signInPage } from "./pages/account";
+import { accountPage, rememberSignedInLogin, signInPage } from "./pages/account";
 import { rulesPage } from "./pages/rules";
 import { peoplePage } from "./pages/people";
 import { settingsPage } from "./pages/settings";
@@ -84,6 +84,7 @@ async function start(): Promise<void> {
       return;
     }
   }
+  if (me) rememberSignedInLogin();
   window.addEventListener("popstate", () => void render(me));
   await render(me);
 }

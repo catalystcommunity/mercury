@@ -62,6 +62,7 @@ fn harness(endpoints: crate::oauth::Endpoints) -> Harness {
     let secrets = Secrets {
         github_webhook_secret: Some(WEBHOOK_SECRET.into()),
         github_client_secret: Some("gh-client-secret".into()),
+        discord_client_secret: Some("dc-client-secret".into()),
         token_key: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
         ..Default::default()
     };
@@ -120,7 +121,11 @@ fn login(app: &AppRef, user: &str, admin: bool) -> (String, String) {
                 domain: "example.org".into(),
                 user_id: user.into(),
             },
-            Some(user),
+            &mercury_store::Profile {
+                display_name: Some(user),
+                handle: Some(user),
+                email: None,
+            },
         )
         .unwrap();
     if admin {
@@ -468,4 +473,294 @@ async fn oauth_link_flow() {
         .open(sealed, &format!("github:{pid}"))
         .unwrap();
     assert!(String::from_utf8(plain).unwrap().contains("gho_x"));
+}
+
+fn discord_req(key: &ed25519_dalek::SigningKey, body: &str, ts: i64, path: &str) -> Request<Body> {
+    use ed25519_dalek::Signer;
+    let ts = ts.to_string();
+    let mut m = ts.as_bytes().to_vec();
+    m.extend_from_slice(body.as_bytes());
+    Request::post(path)
+        .header("x-signature-ed25519", hex::encode(key.sign(&m).to_bytes()))
+        .header("x-signature-timestamp", ts)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn discord_interactions_ping_signature_and_channels() {
+    let h = harness(crate::oauth::Endpoints::default());
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let now = mercury_store::now().unix_timestamp();
+    let ping = r#"{"type":1}"#;
+
+    // No public key yet: refused, not accepted.
+    let (s, _, _) = call(
+        &h.router,
+        discord_req(&key, ping, now, "/discord/interactions"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+
+    h.app
+        .store
+        .set_setting(
+            "discord.public_key",
+            &hex::encode(key.verifying_key().to_bytes()),
+        )
+        .unwrap();
+    // Signed PING, with and without the trailing slash.
+    for path in ["/discord/interactions", "/discord/interactions/"] {
+        let (s, _, v) = call(&h.router, discord_req(&key, ping, now, path)).await;
+        assert_eq!(s, StatusCode::OK, "{path}");
+        assert_eq!(v, json!({"type": 1}));
+    }
+    // Another key, and an old timestamp.
+    let other = ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]);
+    let (s, _, _) = call(
+        &h.router,
+        discord_req(&other, ping, now, "/discord/interactions"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = call(
+        &h.router,
+        discord_req(&key, ping, now - 3600, "/discord/interactions"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    h.app
+        .store
+        .add_rule(&NewRule {
+            name: "prs".into(),
+            enabled: true,
+            source: "github".into(),
+            event_pattern: "pull_request.*".into(),
+            scope_pattern: "catalystcommunity/*".into(),
+            target: Target::Channel {
+                connector: "discord".into(),
+                channel_id: "123".into(),
+            },
+        })
+        .unwrap();
+    let cmd = r#"{"type":2,"id":"i1","guild_id":"g1","channel_id":"c1","member":{"user":{"id":"u1"}},
+        "data":{"name":"catalyst","options":[{"type":1,"name":"channels"}]}}"#;
+    let (s, _, v) = call(
+        &h.router,
+        discord_req(&key, cmd, now, "/discord/interactions/"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["type"], 4);
+    assert_eq!(v["data"]["flags"], 64);
+    assert_eq!(v["data"]["allowed_mentions"], json!({"parse": []}));
+    let text = v["data"]["content"].as_str().unwrap();
+    assert!(text.contains("<#123>"), "{text}");
+    assert!(
+        text.contains("prs (`pull_request.*` from `catalystcommunity/*`)"),
+        "{text}"
+    );
+    assert!(text.contains("http://mercury.test/privacy.html"), "{text}");
+    assert!(!text.contains("direct messages"), "{text}");
+
+    // Limited to one server and one channel.
+    h.app.store.set_setting("discord.guild_id", "g1").unwrap();
+    h.app
+        .store
+        .set_setting("discord.command_channels", "c9")
+        .unwrap();
+    let (_, _, v) = call(
+        &h.router,
+        discord_req(&key, cmd, now, "/discord/interactions"),
+    )
+    .await;
+    let text = v["data"]["content"].as_str().unwrap();
+    assert_eq!(text, "Use Mercury commands in <#c9>.");
+    let elsewhere = cmd
+        .replace(r#""guild_id":"g1""#, r#""guild_id":"g2""#)
+        .replace("c1", "c9");
+    let (_, _, v) = call(
+        &h.router,
+        discord_req(&key, &elsewhere, now, "/discord/interactions"),
+    )
+    .await;
+    assert!(v["data"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("only in the Catalyst Community server"));
+    let here = cmd.replace("c1", "c9");
+    let (_, _, v) = call(
+        &h.router,
+        discord_req(&key, &here, now, "/discord/interactions"),
+    )
+    .await;
+    assert!(v["data"]["content"].as_str().unwrap().contains("<#123>"));
+}
+
+/// A fake Discord: OAuth token, user, and the role connection, which it
+/// records.
+async fn fake_discord(seen: Arc<Mutex<Vec<Value>>>) -> String {
+    use axum::routing::{get, post, put};
+    let r = Router::new()
+        .route(
+            "/token",
+            post(|body: String| async move {
+                assert!(body.contains("code=dc-code"), "{body}");
+                assert!(body.contains("client_secret=dc-client-secret"), "{body}");
+                axum::Json(json!({"access_token": "dc_x", "scope": "identify role_connections.write", "expires_in": 604800}))
+            }),
+        )
+        .route(
+            "/users/@me",
+            get(|h: axum::http::HeaderMap| async move {
+                assert_eq!(h.get("authorization").unwrap(), "Bearer dc_x");
+                axum::Json(json!({"id": "777", "username": "alicesmith"}))
+            }),
+        )
+        .route(
+            "/users/@me/applications/{app}/role-connection",
+            put(
+                move |axum::extract::Path(app): axum::extract::Path<String>,
+                      h: axum::http::HeaderMap,
+                      axum::Json(v): axum::Json<Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        assert_eq!(app, "dc-app");
+                        assert_eq!(h.get("authorization").unwrap(), "Bearer dc_x");
+                        seen.lock().unwrap().push(v.clone());
+                        axum::Json(v)
+                    }
+                },
+            ),
+        );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn discord_linked_roles_flow() {
+    let seen = Arc::new(Mutex::new(vec![]));
+    let base = fake_discord(seen.clone()).await;
+    let endpoints = crate::oauth::Endpoints {
+        discord_authorize: format!("{base}/authorize"),
+        discord_token: format!("{base}/token"),
+        discord_user: format!("{base}/users/@me"),
+        discord_api: base.clone(),
+        ..Default::default()
+    };
+    let h = harness(endpoints);
+    h.app
+        .store
+        .set_setting("discord.client_id", "dc-app")
+        .unwrap();
+
+    // No session: go to the sign-in page, which comes back here.
+    let (s, hd, _) = call(
+        &h.router,
+        Request::get("/discord/linked-roles/")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(
+        hd[header::LOCATION],
+        "/?return_to=%2Fdiscord%2Flinked-roles%2F"
+    );
+
+    let (_, session) = login(&h.app, "AliceSmith", false);
+    let (s, hd, _) = call(
+        &h.router,
+        Request::get("/discord/linked-roles/")
+            .header(header::COOKIE, &session)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let loc = hd[header::LOCATION].to_str().unwrap().to_string();
+    assert!(loc.starts_with(&format!("{base}/authorize?")), "{loc}");
+    assert!(
+        loc.contains("scope=identify%20role_connections.write"),
+        "{loc}"
+    );
+    let state = loc
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+    let flow_cookie = hd[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let (s, hd, _) = call(
+        &h.router,
+        Request::get(format!(
+            "/auth/link/discord/callback?state={state}&code=dc-code"
+        ))
+        .header(header::COOKIE, format!("{session}; {flow_cookie}"))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let loc = hd[header::LOCATION].to_str().unwrap();
+    assert!(loc.contains("notice="), "{loc}");
+    let sent = seen.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["platform_name"], "LinkKeys");
+    assert_eq!(sent[0]["platform_username"], "AliceSmith@example.org");
+    assert_eq!(sent[0]["metadata"]["linkkeys_verified"], "1");
+    let me = h
+        .app
+        .store
+        .principal_by_identity("example.org", "AliceSmith")
+        .unwrap()
+        .unwrap();
+    let links = h.app.store.linked_accounts(&me.id).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].external_id, "777");
+
+    // A plain link (not from Linked Roles) does not touch the role
+    // connection.
+    let (_, hd, _) = call(
+        &h.router,
+        Request::get("/auth/link/discord/start")
+            .header(header::COOKIE, &session)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let loc = hd[header::LOCATION].to_str().unwrap().to_string();
+    assert!(!loc.contains("role_connections"), "{loc}");
+}
+
+#[test]
+fn sign_in_return_path_is_local_only() {
+    use crate::auth::local_path;
+    assert_eq!(
+        local_path(Some("/discord/linked-roles/")).as_deref(),
+        Some("/discord/linked-roles/")
+    );
+    for bad in [
+        "https://evil.example/",
+        "//evil.example/",
+        "/\\evil.example",
+        "evil",
+        "",
+    ] {
+        assert_eq!(local_path(Some(bad)), None, "{bad}");
+    }
+    assert_eq!(local_path(None), None);
 }

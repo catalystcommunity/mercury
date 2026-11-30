@@ -14,7 +14,7 @@ use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::state::AppRef;
-use crate::{api, auth, oauth, webhooks};
+use crate::{api, auth, discord, oauth, webhooks};
 
 pub const SESSION_COOKIE: &str = "mercury_session";
 pub const FLOW_COOKIE: &str = "mercury_flow";
@@ -51,6 +51,11 @@ pub fn router(app: AppRef, ui_dir: Option<&Path>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route("/hooks/github", post(webhooks::github))
+        // Both forms: the URL in the Discord portal may end with a slash.
+        .route("/discord/interactions", post(discord::interactions))
+        .route("/discord/interactions/", post(discord::interactions))
+        .route("/discord/linked-roles", get(discord::linked_roles))
+        .route("/discord/linked-roles/", get(discord::linked_roles))
         .route("/auth/linkkeys/start", get(auth::start))
         .route("/auth/linkkeys/callback", get(auth::callback))
         .route("/auth/logout", post(auth::logout))

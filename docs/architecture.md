@@ -55,8 +55,13 @@ most for a reply.
     `verify-assertion`.
   - Mercury then checks the domain, the audience (the RP domain), the
     application ID, the nonce, and the times.
-  - Mercury asks for no claims. It uses the identity and the display name
-    in the assertion.
+  - Mercury asks for the claims `handle`, `display_name`, and `email` as
+    required, each with `verified_by: home_domain`. After
+    `verify-assertion`, it calls `userinfo-fetch` at the IDP of the person
+    (`_linkkeys_apis` https base). The RP refuses the login when a claim is
+    not verified (`required_claim_unverified`). Mercury then checks each
+    claim again: subject, not revoked, not expired, text value.
+  - Any home domain can sign in when `linkkeys.allowed_domains` is empty.
   - The pending login is single use and bound to a browser cookie (login
     CSRF protection).
   - The RP account must be an application account
@@ -89,6 +94,12 @@ most for a reply.
 | --- | --- |
 | `GET /healthz`, `GET /readyz` | Public. `readyz` fails during a stop. |
 | `POST /hooks/github` | HMAC signature. |
+| `GET /discord/linked-roles` (also with `/`) | Session; without one, the sign-in page, which comes back here. |
+| `POST /discord/interactions` (also with `/`) | Ed25519 signature of Discord (`discord.public_key`), timestamp within 5 minutes. |
+
+Slash commands work only in the server of `discord.guild_id` and in the
+channels of `discord.command_channels`, when these settings are set. With
+`discord.guild_id`, Mercury registers the commands for that server only.
 | `GET /auth/linkkeys/start`, `/auth/linkkeys/callback` | Public (sign-in). |
 | `POST /auth/logout` | Session. |
 | `GET /auth/link/{provider}/start`, `/callback` | Session. |
@@ -97,6 +108,22 @@ most for a reply.
 
 A state-changing `/api` request must have the `X-Mercury-Request` header.
 A cross-site form cannot set it, and Mercury allows no CORS.
+
+## Discord Linked Roles
+
+1. The person opens the verification URL from Discord:
+   `/discord/linked-roles/`.
+2. With no session, Mercury sends the person to sign in with
+   `return_to=/discord/linked-roles/`. `return_to` must be a path on this
+   origin.
+3. Mercury starts the Discord link flow with the scopes
+   `identify role_connections.write`.
+4. At the callback, Mercury links the Discord account, then sets the role
+   connection with the token of the person: platform `LinkKeys`, user name
+   `<handle>@<domain>`, metadata `linkkeys_verified = 1`.
+
+Mercury registers the metadata schema at each start (bot token and
+`discord.client_id` must be set).
 
 ## Stop sequence
 
@@ -111,8 +138,10 @@ default SIGTERM action, so the handler is necessary.
   audit log shows it as `received` with no `routed` record.
 - The dispatcher sends one event at a time.
 - Linked accounts are not validated past the OAuth login.
-- No Discord gateway or interactions endpoint yet: Mercury sends, but
-  does not receive, from Discord.
+- No Discord gateway: Mercury does not read channel messages. It receives
+  only slash commands, through the interactions endpoint.
+- Linked Roles sets the role connection one time, at the link. Mercury
+  does not update or clear it later (for example at unlink).
 - The Discord DM channel cache is in memory.
 - Only one connector (Discord) can take a DM. `dm_connectors` is the place
   for a per-person preference.
@@ -120,7 +149,8 @@ default SIGTERM action, so the handler is necessary.
 ## Planned work
 
 1. A durable queue in SQLite (an outbox), with retries after a restart.
-2. Discord interactions endpoint (slash commands), as a source.
+2. Linked Roles metadata from linked accounts (for example "has a linked
+   GitHub account") and updates after a change.
 3. Per-person subscriptions: a person selects the events they want as DMs.
 4. Validation of linked accounts through signed LinkKeys claims.
 5. Actions for a person with their stored tokens ("on behalf of").

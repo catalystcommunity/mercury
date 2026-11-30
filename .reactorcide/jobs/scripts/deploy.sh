@@ -65,12 +65,14 @@ kubectl create secret docker-registry regcred \
 
 # The store is the truth: the Secret is written again at each deploy, so
 # a rotation in the store reaches the pod at the next deploy. An empty
-# value is left out (the feature stays off and the admin page says so).
+# value, or the value "unset", is left out (the feature stays off and the
+# admin page says so). The store cannot hold an empty value, and a job
+# fails on a missing key, so "unset" is the placeholder.
 SECRET_DIR="$(mktemp -d)"
 trap 'rm -rf "${SECRET_DIR}"' EXIT
 ARGS=()
 add_secret() {  # env name, store value
-    if [ -n "$2" ]; then
+    if [ -n "$2" ] && [ "$2" != "unset" ]; then
         printf '%s' "$2" > "${SECRET_DIR}/$1"
         ARGS+=(--from-file="$1=${SECRET_DIR}/$1")
     else

@@ -22,6 +22,7 @@ export async function peoplePage(me: Me): Promise<HTMLElement> {
       "tr",
       {},
       h("td", {}, p.display_name ?? "—"),
+      h("td", {}, p.handle ?? "—"),
       h("td", {}, p.identity.domain),
       h("td", {}, h("code", {}, p.identity.user_id)),
       h("td", {}, accounts.length ? accounts.map((a) => `${a.provider}: ${a.username ?? a.external_id}`).join(", ") : "—"),
@@ -41,7 +42,7 @@ export async function peoplePage(me: Me): Promise<HTMLElement> {
       h(
         "table",
         {},
-        h("thead", {}, h("tr", {}, ...["Name", "Domain", "User ID", "Linked accounts", "Last sign-in", "Role", ""].map((t) => h("th", { scope: "col" }, t)))),
+        h("thead", {}, h("tr", {}, ...["Name", "Handle", "Domain", "User ID", "Linked accounts", "Last sign-in", "Role", ""].map((t) => h("th", { scope: "col" }, t)))),
         h("tbody", {}, ...rows),
       ),
     ),

@@ -83,6 +83,13 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (source, delivery_id)
     );
     "#,
+    // 2: verified LinkKeys claims of a principal (handle and email). An
+    // admin grant can name a handle; it is pinned to the user ID at the
+    // first sign-in that uses it.
+    r#"
+    ALTER TABLE principals ADD COLUMN handle TEXT;
+    ALTER TABLE principals ADD COLUMN email TEXT;
+    "#,
 ];
 
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {

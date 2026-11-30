@@ -3,6 +3,7 @@
 mod api;
 mod auth;
 mod config;
+mod discord;
 mod dispatch;
 mod oauth;
 mod state;
@@ -86,9 +87,22 @@ enum SettingsCmd {
 
 #[derive(Subcommand)]
 enum AdminCmd {
-    /// Make a LinkKeys identity an admin. It applies now, or at the first
-    /// sign-in of that identity.
-    Grant { domain: String, user_id: String },
+    /// Make a LinkKeys identity an admin. Give the user ID, the verified
+    /// email, or the verified handle. A user ID grant applies now if the
+    /// identity signed in before; otherwise each grant applies at the next
+    /// sign-in. An email or handle grant is then pinned to the user ID.
+    Grant {
+        domain: String,
+        /// LinkKeys user ID, verified email, or verified handle.
+        user_id: String,
+    },
+    /// Remove a grant that has not applied yet (by user ID, email, or
+    /// handle). It does not take the admin role from a principal.
+    Revoke {
+        domain: String,
+        /// LinkKeys user ID, email, or handle, as in the grant.
+        user_id: String,
+    },
     /// List principals and their admin role.
     List,
 }
@@ -191,12 +205,33 @@ async fn serve(env: ProcessEnv) -> anyhow::Result<()> {
         store,
         audit,
         secrets,
-        vec![discord],
+        vec![discord.clone()],
         http,
         oauth::Endpoints::default(),
     )?;
     if config::public_url(&app.store).is_none() {
         tracing::warn!("setting public_url is not set: sign-in and linking are off");
+    }
+    if discord.is_configured() {
+        if let Some(app_id) = config::get(&app.store, "discord.client_id") {
+            let discord = discord.clone();
+            let app_store = app.store.clone();
+            tokio::spawn(async move {
+                let guild = config::get(&app_store, "discord.guild_id");
+                match discord.register_commands(&app_id, guild.as_deref()).await {
+                    Ok(()) => tracing::info!("discord slash commands registered"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "discord slash command registration failed")
+                    }
+                }
+                match discord.register_role_metadata(&app_id).await {
+                    Ok(()) => tracing::info!("discord linked roles metadata registered"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "discord linked roles metadata registration failed")
+                    }
+                }
+            });
+        }
     }
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -302,6 +337,13 @@ fn admin_cmd(store: &Store, cmd: AdminCmd) -> anyhow::Result<()> {
         AdminCmd::Grant { domain, user_id } => {
             store.add_admin_grant(&domain, &user_id)?;
             println!("admin grant for {user_id} at {domain}");
+        }
+        AdminCmd::Revoke { domain, user_id } => {
+            if store.remove_admin_grant(&domain, &user_id)? {
+                println!("removed the admin grant for {user_id} at {domain}");
+            } else {
+                println!("no admin grant for {user_id} at {domain}");
+            }
         }
         AdminCmd::List => {
             for p in store.principals()? {

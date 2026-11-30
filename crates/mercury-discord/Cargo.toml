@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 mercury-core.workspace = true
 async-trait.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

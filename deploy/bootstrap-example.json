@@ -5,12 +5,13 @@
     "linkkeys.rp_fingerprints": "<sha256 hex of the RP TLS key>",
     "linkkeys.rp_domain": "example.org",
     "linkkeys.application_id": "mercury",
-    "linkkeys.allowed_domains": "example.org",
+    "linkkeys.allowed_domains": "",
     "discord.client_id": "<Discord application ID>",
+    "discord.public_key": "<Discord application public key>",
     "github.client_id": "<GitHub OAuth client ID>"
   },
   "admin_grants": [
-    {"domain": "example.org", "user_id": "<LinkKeys user ID of the first admin>"}
+    {"domain": "example.org", "user_id": "<LinkKeys user ID, verified email, or handle of the first admin>"}
   ],
   "rules": [
     {

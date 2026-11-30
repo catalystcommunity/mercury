@@ -39,6 +39,8 @@ export interface Principal {
   id: string;
   identity: Identity;
   display_name: string | null;
+  handle: string | null;
+  email: string | null;
   is_admin: boolean;
   created_at: string;
   last_login_at: string | null;

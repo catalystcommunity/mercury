@@ -11,6 +11,9 @@ use mercury_core::{Address, Connector, ConnectorError, Message};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+pub mod interactions;
+pub mod linked_roles;
+
 pub const PROVIDER: &str = "discord";
 pub const API_BASE: &str = "https://discord.com/api/v10";
 
@@ -56,15 +59,64 @@ impl DiscordConnector {
         })
     }
 
-    /// POST with one retry on 429, after the delay that Discord asks for
-    /// (capped at 10 s).
     async fn post(&self, path: &str, body: &Value) -> Result<Value, ConnectorError> {
+        self.request(reqwest::Method::POST, path, body).await
+    }
+
+    /// Set the slash commands of the application (a bulk overwrite, so it
+    /// is safe to do at each start). With a server ID, the commands are
+    /// registered for that server only, and the global list is cleared.
+    pub async fn register_commands(
+        &self,
+        application_id: &str,
+        guild_id: Option<&str>,
+    ) -> Result<(), ConnectorError> {
+        let global = format!("/applications/{application_id}/commands");
+        match guild_id {
+            Some(g) => {
+                self.request(
+                    reqwest::Method::PUT,
+                    &format!("/applications/{application_id}/guilds/{g}/commands"),
+                    &interactions::commands(),
+                )
+                .await?;
+                self.request(reqwest::Method::PUT, &global, &json!([]))
+                    .await?;
+            }
+            None => {
+                self.request(reqwest::Method::PUT, &global, &interactions::commands())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Set the Linked Roles metadata schema of the application (a bulk
+    /// overwrite, so it is safe to do at each start).
+    pub async fn register_role_metadata(&self, application_id: &str) -> Result<(), ConnectorError> {
+        self.request(
+            reqwest::Method::PUT,
+            &format!("/applications/{application_id}/role-connections/metadata"),
+            &linked_roles::metadata(),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// A request with one retry on 429, after the delay that Discord asks
+    /// for (capped at 10 s).
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, ConnectorError> {
         let token = self.token()?;
         let url = format!("{}{path}", self.api_base);
         for attempt in 0..2 {
             let resp = self
                 .http
-                .post(&url)
+                .request(method.clone(), &url)
                 .header("Authorization", format!("Bot {token}"))
                 .json(body)
                 .send()
@@ -142,7 +194,7 @@ impl Connector for DiscordConnector {
     }
 }
 
-fn cut(s: &str, max: usize) -> String {
+pub(crate) fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {

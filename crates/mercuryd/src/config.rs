@@ -120,6 +120,18 @@ pub const SETTINGS: &[(&str, &str)] = &[
         "Discord application client ID, for account linking",
     ),
     (
+        "discord.public_key",
+        "Discord application public key (hex), to check interaction requests",
+    ),
+    (
+        "discord.guild_id",
+        "Discord server ID. Set: slash commands are registered for this server only, and Mercury refuses commands from other places",
+    ),
+    (
+        "discord.command_channels",
+        "Comma-separated Discord channel IDs where slash commands work (empty: any channel)",
+    ),
+    (
         "discord.oauth_scopes",
         "Discord OAuth scopes (default: identify)",
     ),
