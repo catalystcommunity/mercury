@@ -39,14 +39,37 @@ most for a reply.
 | GitHub | `issue_comment.created` (also `edited`, `deleted`) | Comment on an issue or a pull request, with an excerpt of the text. |
 | GitHub | `pull_request_review_comment.created` | Comment on a line of code in a pull request, with the file and an excerpt. |
 | GitHub | `pull_request_review.submitted` | Review: approved, changes requested, or commented, with an excerpt. |
-| VCSStar | `pull_request_comment.created` (also `edited`, `deleted`) | Comment on a pull request. |
-| VCSStar | `pull_request_review.submitted` | Review of a pull request. |
+| VCSStar | `pull_request_comment.created` (also `edited`, `deleted`) | Comment on a pull request, with the file and an excerpt of the text. |
+| VCSStar | `pull_request_review.submitted` | Review: approved, changes requested, or commented, with an excerpt. |
 
-A VCSStar event does not include the text of the comment or the review, or
-the title of the pull request. The message gives the person, the
-repository, and the number. When the `vcsstar.web_url` setting is set, it
-links to the pull request. `crates/mercury-vcsstar/src/lib.rs` has the full
-kind table.
+### VCSStar pull requests
+
+A VCSStar pull request event can include the pull request, the comment,
+and the review. Older VCSStar versions send only the number and the
+branches. The message uses the data that the event has:
+
+- The title is `org/repo#number: title`. With no pull request data, the
+  title is `org/repo#number`.
+- When a pull request opens, opens again, or becomes ready for review, the
+  message shows the branches and the description. Mercury removes HTML
+  comments (templates and mirror markers) and extra empty lines from the
+  description. It shows 800 characters at most, and cuts a longer
+  description at a line end when possible.
+- A comment or a review shows an excerpt of 300 characters at most.
+- When the `vcsstar.web_url` setting is set, the message links to the pull
+  request.
+
+VCSStar issue events use the GitHub names: `issues.opened`,
+`issues.closed`, `issue_comment.created`, and the others. The message for
+an issue that opens shows the description, with the same limits.
+
+A VCSStar commit status has the kind `status.<state>`: `status.failure`,
+`status.error`, `status.success`, or `status.pending`. To send failed
+checks to a channel, make rules for `status.failure` and `status.error`.
+The message links to the `target_url` of the status (for example, the CI
+run).
+
+`crates/mercury-vcsstar/src/lib.rs` has the full kind table.
 
 GitHub sends one `pull_request_review_comment` for each line comment in a
 review, and also one `pull_request_review.submitted`.

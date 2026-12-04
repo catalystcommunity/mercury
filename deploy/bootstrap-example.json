@@ -31,6 +31,13 @@
       "target": {"type": "channel", "connector": "discord", "channel_id": "<channel ID>"}
     },
     {
+      "name": "VCSStar pull requests opened to the dev channel",
+      "source": "vcsstar",
+      "event_pattern": "pull_request.opened",
+      "scope_pattern": "catalystcommunity/*",
+      "target": {"type": "channel", "connector": "discord", "channel_id": "<channel ID>"}
+    },
+    {
       "name": "VCSStar comments to the dev channel",
       "source": "vcsstar",
       "event_pattern": "pull_request_comment.created",
