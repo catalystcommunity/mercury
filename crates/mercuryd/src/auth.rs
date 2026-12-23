@@ -3,16 +3,18 @@
 //! 1. `GET /auth/linkkeys/start?login=you@example.org`: parse the login
 //!    name, check the domain allowlist, make a nonce and a state, bind the
 //!    state to a new browser cookie, ask the RP to sign the request, and
-//!    redirect to the IDP of the domain.
-//! 2. The IDP redirects to `/auth/linkkeys/callback?state=..&encrypted_token=..`.
+//!    answer with a page that posts the request to the IDP of the domain.
+//! 2. The browser comes back with `POST /auth/linkkeys/callback?state=..` and
+//!    the form field `encrypted_token`. This is a cross-site POST, so the
+//!    flow cookie is `SameSite=None`.
 //!    Take the pending state (single use), check the browser binding, have
 //!    the RP decrypt and verify, check the assertion, fetch the required
 //!    claims (handle, display name, email, each verified by the home
 //!    domain), and make a session.
 
-use axum::extract::{Query, State};
+use axum::extract::{Form, Query, State};
 use axum::http::{header, HeaderMap};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use mercury_core::LinkKeysIdentity;
 use mercury_linkkeys::{RpConfig, TcpRpCaller};
 use mercury_store::{random_token, token_hash, PendingFlow, Profile};
@@ -21,7 +23,8 @@ use serde::Deserialize;
 use crate::config;
 use crate::state::AppRef;
 use crate::web::{
-    back_to_ui, clear_cookie, cookie, redirect, set_cookie, FLOW_COOKIE, SESSION_COOKIE,
+    back_to_ui, clear_cookie, cookie, cross_site_cookie, redirect, set_cookie, FLOW_COOKIE,
+    SESSION_COOKIE,
 };
 
 const FLOW_TTL: time::Duration = time::Duration::minutes(10);
@@ -125,34 +128,51 @@ pub async fn start(State(app): State<AppRef>, Query(q): Query<StartQuery>) -> Re
         tracing::error!(error = %e, "store pending login");
         return back_to_ui("error", "Sign-in failed");
     }
-    let mut resp = redirect(&mercury_linkkeys::authorize_url(
-        &base,
-        &signed_request,
-        username.as_deref(),
-    ));
+    let mut resp = authorize_response(&base, &signed_request, username.as_deref());
     resp.headers_mut().append(
         header::SET_COOKIE,
-        set_cookie(
-            FLOW_COOKIE,
-            &binding,
-            FLOW_TTL.whole_seconds(),
-            app.secure_cookies(),
-        ),
+        cross_site_cookie(FLOW_COOKIE, &binding, FLOW_TTL.whole_seconds()),
     );
     resp
+}
+
+/// The page that posts the signed request to the IDP, with a CSP that
+/// permits only its own script.
+pub(crate) fn authorize_response(
+    base: &str,
+    signed_request: &str,
+    username: Option<&str>,
+) -> Response {
+    let nonce = random_token();
+    let page = mercury_linkkeys::authorize_page(base, signed_request, username, &nonce);
+    let csp = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    (
+        [
+            (header::CONTENT_SECURITY_POLICY, csp),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        Html(page),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
 pub struct CallbackQuery {
     state: String,
+}
+
+#[derive(Deserialize)]
+pub struct CallbackForm {
     encrypted_token: Option<String>,
-    error: Option<String>,
 }
 
 pub async fn callback(
     State(app): State<AppRef>,
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
+    Form(form): Form<CallbackForm>,
 ) -> Response {
     let flow = match app.store.take_pending(&q.state) {
         Ok(Some(f)) if f.kind == "linkkeys" => f,
@@ -175,10 +195,7 @@ pub async fn callback(
             "The sign-in started in another browser. Try again.",
         );
     }
-    if let Some(err) = q.error {
-        return back_to_ui("error", &format!("LinkKeys refused the sign-in: {err}"));
-    }
-    let Some(token) = q.encrypted_token else {
+    let Some(token) = form.encrypted_token else {
         return back_to_ui("error", "The sign-in reply has no token");
     };
     let (Some(domain), Some(nonce)) = (flow.domain, flow.nonce) else {
@@ -256,7 +273,7 @@ pub async fn callback(
             secure,
         ),
     );
-    h.append(header::SET_COOKIE, clear_cookie(FLOW_COOKIE, secure));
+    h.append(header::SET_COOKIE, cross_site_cookie(FLOW_COOKIE, "", 0));
     resp
 }
 

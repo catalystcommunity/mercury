@@ -23,18 +23,17 @@ mercury-vcsstar = { path = "crates/mercury-vcsstar" }
 mercury-discord = { path = "crates/mercury-discord" }
 mercury-linkkeys = { path = "crates/mercury-linkkeys" }
 
-# LinkKeys v0.16.13. The transport crate comes from the same revision so the
-# CSIL-RPC envelope matches the server.
-liblinkkeys = { git = "https://github.com/catalystcommunity/linkkeys", rev = "50325a3e3fb2c3ad68cab24584569519d24a058e" }
-linkkeys-rpc-client = { git = "https://github.com/catalystcommunity/linkkeys", rev = "50325a3e3fb2c3ad68cab24584569519d24a058e" }
-csilgen-transport = { git = "https://github.com/catalystcommunity/linkkeys", rev = "50325a3e3fb2c3ad68cab24584569519d24a058e" }
+# LinkKeys v0.17.0 (post-quantum).
+liblinkkeys = { git = "https://github.com/catalystcommunity/linkkeys", rev = "4db0c9bfb9417592c0ca8c4e15487218d99a7ccc" }
+linkkeys-rpc-client = { git = "https://github.com/catalystcommunity/linkkeys", rev = "4db0c9bfb9417592c0ca8c4e15487218d99a7ccc" }
+# The envelope codec, for the fake RP server in the tests.
+csilgen-transport = { git = "https://github.com/catalystcommunity/linkkeys", rev = "4db0c9bfb9417592c0ca8c4e15487218d99a7ccc" }
 
 axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs"] }
 tower-http = { version = "0.6", features = ["fs", "trace"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 hickory-resolver = "0.26"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

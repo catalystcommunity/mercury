@@ -2,8 +2,10 @@
 //!
 //! Mercury holds no RP keys. It calls the `Rp` service of a LinkKeys server
 //! with the RP function (an in-cluster Service) over CSIL-RPC on TCP with
-//! TLS pinned to the server's key fingerprints. The API key goes in the
-//! envelope `auth` field. The key belongs to an *application account*
+//! TLS. The TLS certificate carries no trust. The server signs the TLS
+//! session with a domain key (`Handshake/bind`), and the fingerprint of that
+//! key must be one of the configured fingerprints. The API key goes in the
+//! envelope `auth` field, after that check. The key belongs to an *application account*
 //! (`linkkeys user create mercury "Mercury" --application-id mercury`); the
 //! RP takes the application from that account.
 //!
@@ -13,23 +15,18 @@
 //! All calls here block. From async code, call them in
 //! `tokio::task::spawn_blocking`.
 
-use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::time::Duration;
 
-use csilgen_transport::carrier::StreamCarrier;
-use csilgen_transport::rpc::RpcClient;
 use liblinkkeys::generated::types as lk;
 use liblinkkeys::generated::{
     decode_rp_decrypt_response, decode_rp_error, decode_rp_sign_response,
     decode_rp_verify_response, decode_user_info, encode_rp_decrypt_request, encode_rp_sign_request,
     encode_rp_user_info_request, encode_rp_verify_request,
 };
+use linkkeys_rpc_client::BoundConnection;
 
 pub use liblinkkeys::identity_input::{parse_identity_input, IdentityInput};
-
-const MAX_FRAME: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoginError {
@@ -50,7 +47,8 @@ pub enum LoginError {
 pub struct RpConfig {
     /// `host:port` of the RP CSIL-RPC listener.
     pub address: String,
-    /// SHA-256 fingerprints of the RP server's raw Ed25519 TLS key.
+    /// SHA-256 fingerprints of the domain signing keys of the RP server: the
+    /// `fp=` values of its `_linkkeys` DNS record.
     pub fingerprints: Vec<String>,
     /// The RP domain: the audience of each assertion.
     pub rp_domain: String,
@@ -70,7 +68,7 @@ pub trait RpCaller: Send + Sync {
 pub struct TcpRpCaller {
     address: String,
     api_key: String,
-    tls: Arc<rustls::ClientConfig>,
+    fingerprints: Vec<String>,
 }
 
 impl TcpRpCaller {
@@ -88,12 +86,10 @@ impl TcpRpCaller {
                 "SECRET_MERCURY__LINKKEYS_API_KEY",
             ));
         }
-        let tls = linkkeys_rpc_client::tls::client_config(cfg.fingerprints.clone(), None)
-            .map_err(|e| LoginError::Protocol(format!("rp tls config: {e}")))?;
         Ok(Self {
             address: cfg.address.clone(),
             api_key: cfg.api_key.clone(),
-            tls,
+            fingerprints: cfg.fingerprints.clone(),
         })
     }
 
@@ -112,37 +108,19 @@ impl TcpRpCaller {
     }
 }
 
-/// Keeps the carrier's type parameter local to this module.
-struct Pinned(rustls::StreamOwned<rustls::ClientConnection, TcpStream>);
-
-impl Read for Pinned {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl Write for Pinned {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
-}
-
 impl RpCaller for TcpRpCaller {
     fn call(&self, op: &str, payload: Vec<u8>) -> Result<(Option<String>, Vec<u8>), LoginError> {
-        let host = linkkeys_rpc_client::extract_hostname(&self.address).to_string();
-        let name = rustls::pki_types::ServerName::try_from(host)
-            .map_err(|e| LoginError::Protocol(format!("rp server name: {e}")))?;
-        let conn = rustls::ClientConnection::new(Arc::clone(&self.tls), name)
-            .map_err(|e| LoginError::Protocol(format!("rp tls: {e}")))?;
-        let stream = rustls::StreamOwned::new(conn, self.connect()?);
-        let carrier = StreamCarrier::with_max_frame(Pinned(stream), MAX_FRAME)
-            .map_err(|e| LoginError::Protocol(format!("rp carrier: {e}")))?;
-        let mut client = RpcClient::new(carrier, false);
-        let reply = client
-            .call("Rp", op, payload, Some(self.api_key.clone()))
+        // `open` fails before the API key goes out when the server does not
+        // prove a pinned key.
+        let mut conn = BoundConnection::open(
+            self.connect()?,
+            linkkeys_rpc_client::extract_hostname(&self.address),
+            &self.fingerprints,
+            None,
+        )
+        .map_err(|e| LoginError::Unavailable(format!("Rp/{op}: {e}")))?;
+        let reply = conn
+            .call("Rp", op, payload, Some(&self.api_key))
             .map_err(|e| LoginError::Unavailable(format!("Rp/{op}: {e}")))?;
         Ok((reply.variant, reply.payload))
     }
@@ -439,18 +417,54 @@ fn resolve_apis_https(domain: &str) -> Option<String> {
         .flatten()
 }
 
-/// The IDP authorize URL that the browser goes to. The IDP reads only
-/// `signed_request` and `username`.
-pub fn authorize_url(base: &str, signed_request: &str, username: Option<&str>) -> String {
-    let mut url = format!(
-        "{}/auth/authorize?signed_request={}",
-        base.trim_end_matches('/'),
-        urlencode(signed_request)
-    );
+/// The page that sends the browser to the IDP: a form that posts itself. A
+/// signed request with post-quantum signatures is too large for a URL. The
+/// inline script needs a Content-Security-Policy with `script_nonce`.
+/// Without JavaScript, the person selects "Continue".
+pub fn authorize_page(
+    base: &str,
+    signed_request: &str,
+    username: Option<&str>,
+    script_nonce: &str,
+) -> String {
+    let field = |name: &str, value: &str| {
+        format!(
+            "<input type=\"hidden\" name=\"{name}\" value=\"{}\">",
+            html_escape(value)
+        )
+    };
+    let mut fields = field("signed_request", signed_request);
     if let Some(u) = username {
-        url.push_str(&format!("&username={}", urlencode(u)));
+        fields.push_str(&field("username", u));
     }
-    url
+    format!(
+        "<!DOCTYPE html>\n\
+         <html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Sign in with LinkKeys</title></head><body>\
+         <form id=\"authorize\" method=\"post\" action=\"{}/auth/authorize\">{fields}\
+         <p>Mercury sends you to your LinkKeys domain to sign in.</p>\
+         <button type=\"submit\">Continue</button></form>\
+         <script nonce=\"{}\">document.getElementById(\"authorize\").submit();</script>\
+         </body></html>\n",
+        html_escape(base.trim_end_matches('/')),
+        html_escape(script_nonce),
+    )
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn urlencode(s: &str) -> String {
@@ -693,14 +707,97 @@ mod tests {
     }
 
     #[test]
-    fn authorize_url_shape() {
-        assert_eq!(
-            authorize_url("https://idp.example/x/", "a b", Some("alice")),
-            "https://idp.example/x/auth/authorize?signed_request=a%20b&username=alice"
-        );
-        assert_eq!(
-            authorize_url("https://idp.example", "s", None),
-            "https://idp.example/auth/authorize?signed_request=s"
-        );
+    fn authorize_page_posts_escaped_fields() {
+        let page = authorize_page("https://idp.example/x/", "sr\"<", Some("al&ice"), "n0");
+        assert!(page.contains("method=\"post\" action=\"https://idp.example/x/auth/authorize\""));
+        assert!(page.contains("name=\"signed_request\" value=\"sr&quot;&lt;\""));
+        assert!(page.contains("name=\"username\" value=\"al&amp;ice\""));
+        assert!(page.contains("<script nonce=\"n0\">"));
+        assert!(!authorize_page("https://idp.example", "s", None, "n").contains("username"));
+    }
+
+    /// An RP server on localhost that proves a new ML-DSA-65 key. It answers
+    /// one `decrypt-token` call. Returns its address, the fingerprint of its
+    /// key, and the API key that it got (`None`: no request came).
+    fn bound_rp() -> (
+        String,
+        String,
+        std::thread::JoinHandle<Option<Option<String>>>,
+    ) {
+        use csilgen_transport::rpc::{RpcRequest, RpcResponse};
+        use std::io::{Read, Write};
+
+        let (public_key, private_key) = liblinkkeys::crypto::generate_signing_keypair();
+        let fingerprint = liblinkkeys::crypto::fingerprint(&public_key);
+        let identity = linkkeys_rpc_client::DomainIdentity {
+            domain: "rp.example".into(),
+            algorithm: liblinkkeys::crypto::SigningAlgorithm::MlDsa65,
+            public_key,
+            private_key: private_key.into(),
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let tls = linkkeys_rpc_client::tls::throwaway_server_config("rp.example").unwrap();
+            let conn = rustls::ServerConnection::new(tls).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, sock);
+            linkkeys_rpc_client::answer_bind(&mut stream, &identity).unwrap();
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).ok()?;
+            let mut frame = vec![0u8; u32::from_be_bytes(len) as usize];
+            stream.read_exact(&mut frame).unwrap();
+            let request = RpcRequest::decode(&frame).unwrap();
+            assert_eq!(
+                (request.service.as_str(), request.op.as_str()),
+                ("Rp", "decrypt-token")
+            );
+            let reply = RpcResponse {
+                id: None,
+                status: csilgen_transport::Status::Ok,
+                variant: Some("RpDecryptResponse".into()),
+                error: None,
+                payload: encode_rp_decrypt_response(&lk::RpDecryptResponse {
+                    signed_assertion: "sa".into(),
+                })
+                .unwrap(),
+            }
+            .encode()
+            .unwrap();
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&reply).unwrap();
+            stream.flush().unwrap();
+            Some(request.auth)
+        });
+        (address, fingerprint, server)
+    }
+
+    #[test]
+    fn rp_call_over_a_bound_connection() {
+        let (address, fingerprint, server) = bound_rp();
+        let caller = TcpRpCaller::new(&RpConfig {
+            address,
+            fingerprints: vec!["00".repeat(32), fingerprint],
+            ..cfg()
+        })
+        .unwrap();
+        assert_eq!(Rp { caller: &caller }.decrypt_token("tok").unwrap(), "sa");
+        assert_eq!(server.join().unwrap(), Some(Some("k".into())));
+    }
+
+    #[test]
+    fn a_server_with_another_key_never_gets_the_api_key() {
+        let (address, _, server) = bound_rp();
+        let caller = TcpRpCaller::new(&RpConfig {
+            address,
+            fingerprints: vec!["00".repeat(32)],
+            ..cfg()
+        })
+        .unwrap();
+        let err = Rp { caller: &caller }.decrypt_token("tok").unwrap_err();
+        assert!(matches!(err, LoginError::Unavailable(_)), "{err}");
+        assert_eq!(server.join().unwrap(), None);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -22,6 +22,9 @@ pub const FLOW_COOKIE: &str = "mercury_flow";
 /// form cannot set it, and a cross-site script cannot send it without a
 /// CORS preflight, which Mercury never allows.
 pub const CSRF_HEADER: &str = "x-mercury-request";
+
+/// Limit of the sign-in callback form. A sealed token is some kilobytes.
+const MAX_CALLBACK_BODY: usize = 256 * 1024;
 
 pub fn router(app: AppRef, ui_dir: Option<&Path>) -> Router {
     let api = Router::new()
@@ -58,7 +61,10 @@ pub fn router(app: AppRef, ui_dir: Option<&Path>) -> Router {
         .route("/discord/linked-roles", get(discord::linked_roles))
         .route("/discord/linked-roles/", get(discord::linked_roles))
         .route("/auth/linkkeys/start", get(auth::start))
-        .route("/auth/linkkeys/callback", get(auth::callback))
+        .route(
+            "/auth/linkkeys/callback",
+            post(auth::callback).layer(DefaultBodyLimit::max(MAX_CALLBACK_BODY)),
+        )
         .route("/auth/logout", post(auth::logout))
         .route("/auth/link/{provider}/start", get(oauth::start))
         .route("/auth/link/{provider}/callback", get(oauth::callback))
@@ -70,7 +76,7 @@ pub fn router(app: AppRef, ui_dir: Option<&Path>) -> Router {
         r = r.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)));
     }
     r.layer(middleware::from_fn(security_headers))
-        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
         .with_state(app)
 }
 
@@ -100,12 +106,11 @@ async fn security_headers(req: Request, next: Next) -> Response {
     );
     h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
     h.insert("x-frame-options", HeaderValue::from_static("DENY"));
-    h.insert(
-        "content-security-policy",
-        HeaderValue::from_static(
+    // A page with its own policy keeps it (the LinkKeys sign-in page).
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(
             "default-src 'self'; img-src 'self' data: https:; frame-ancestors 'none'",
-        ),
-    );
+        ));
     resp
 }
 
@@ -171,6 +176,16 @@ pub fn set_cookie(name: &str, value: &str, max_age_secs: i64, secure: bool) -> H
     let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}"
+    ))
+    .expect("cookie values are URL-safe base64")
+}
+
+/// A cookie that the browser also sends with a cross-site POST: the IDP
+/// posts the sign-in reply. Browsers accept `SameSite=None` only with
+/// `Secure`, which they also permit on `http://localhost`.
+pub fn cross_site_cookie(name: &str, value: &str, max_age_secs: i64) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{name}={value}; Path=/; HttpOnly; SameSite=None; Secure; Max-Age={max_age_secs}"
     ))
     .expect("cookie values are URL-safe base64")
 }

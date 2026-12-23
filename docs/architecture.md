@@ -112,9 +112,15 @@ items can post two times.
   only identity that Mercury trusts.
 - Sign-in uses only LinkKeys, as a regular relying party. Mercury holds no
   RP keys. It calls the `Rp` service of a LinkKeys server over CSIL-RPC on
-  TCP, with TLS pinned to the fingerprints of the server key.
+  TCP with TLS. The server proves a domain signing key on each connection
+  (`Handshake/bind`). The fingerprint of that key must be in
+  `linkkeys.rp_fingerprints`. The TLS certificate carries no trust.
   - `sign-request` -> IDP authorize page -> callback -> `decrypt-token` ->
     `verify-assertion`.
+  - The signed request and the token are too large for a URL. The start page
+    posts a form to the IDP, and the IDP posts the token to the callback.
+    The callback POST is cross-site, so the flow cookie is
+    `SameSite=None; Secure`. The session cookie stays `SameSite=Lax`.
   - Mercury then checks the domain, the audience (the RP domain), the
     application ID, the nonce, and the times.
   - Mercury asks for the claims `handle`, `display_name`, and `email` as
@@ -163,7 +169,7 @@ items can post two times.
 Slash commands work only in the server of `discord.guild_id` and in the
 channels of `discord.command_channels`, when these settings are set. With
 `discord.guild_id`, Mercury registers the commands for that server only.
-| `GET /auth/linkkeys/start`, `/auth/linkkeys/callback` | Public (sign-in). |
+| `GET /auth/linkkeys/start`, `POST /auth/linkkeys/callback` | Public (sign-in). |
 | `POST /auth/logout` | Session. |
 | `GET /auth/link/{provider}/start`, `/callback` | Session. |
 | `GET /api/me`, `DELETE /api/accounts/{provider}` | Session. |
