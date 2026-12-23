@@ -866,3 +866,94 @@ fn sign_in_return_path_is_local_only() {
     }
     assert_eq!(local_path(None), None);
 }
+
+#[tokio::test]
+async fn linkkeys_authorize_page_keeps_its_csp() {
+    use axum::response::IntoResponse;
+    let resp = crate::auth::authorize_response("https://idp.example", "sr", Some("alice"));
+    let csp = resp.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let nonce = csp
+        .split("'nonce-")
+        .nth(1)
+        .and_then(|s| s.split('\'').next())
+        .unwrap()
+        .to_string();
+    let body = axum::body::to_bytes(resp.into_response().into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let page = String::from_utf8(body.to_vec()).unwrap();
+    assert!(page.contains(&format!("<script nonce=\"{nonce}\">")));
+
+    // Other pages get the default policy.
+    let h = harness(Default::default());
+    let (_, hd, _) = call(
+        &h.router,
+        Request::get("/healthz").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert!(hd[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .starts_with("default-src 'self'"));
+}
+
+#[tokio::test]
+async fn linkkeys_callback_is_a_bound_form_post() {
+    let h = harness(Default::default());
+    let start = |state: &str| {
+        h.app
+            .store
+            .put_pending(
+                state,
+                &mercury_store::PendingFlow {
+                    kind: "linkkeys".into(),
+                    binding_hash: mercury_store::token_hash("bind"),
+                    nonce: Some("n".into()),
+                    domain: Some("example.org".into()),
+                    principal_id: None,
+                    return_to: None,
+                    expires_at: mercury_store::now() + time::Duration::minutes(5),
+                },
+            )
+            .unwrap();
+    };
+    let post = |state: &str, cookie: Option<&str>, body: &str| {
+        let mut b = Request::post(format!("/auth/linkkeys/callback?state={state}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::ORIGIN, "https://idp.example");
+        if let Some(c) = cookie {
+            b = b.header(header::COOKIE, format!("{}={c}", crate::web::FLOW_COOKIE));
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    };
+    let error = |hd: &axum::http::HeaderMap| hd[header::LOCATION].to_str().unwrap().to_string();
+
+    // Another browser: refused, and the state is used up.
+    start("s1");
+    let (s, hd, _) = call(&h.router, post("s1", None, "encrypted_token=t")).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(error(&hd).contains("another%20browser"), "{}", error(&hd));
+    let (_, hd, _) = call(&h.router, post("s1", Some("bind"), "encrypted_token=t")).await;
+    assert!(error(&hd).contains("already%20used"), "{}", error(&hd));
+
+    // The token comes from the form, not from the query.
+    start("s2");
+    let (_, hd, _) = call(
+        &h.router,
+        post("s2&encrypted_token=t", Some("bind"), "other=1"),
+    )
+    .await;
+    assert!(error(&hd).contains("no%20token"), "{}", error(&hd));
+
+    // With the token, the flow goes on to the RP (not configured here).
+    start("s3");
+    let (_, hd, _) = call(&h.router, post("s3", Some("bind"), "encrypted_token=t")).await;
+    assert!(error(&hd).contains("did%20not%20verify"), "{}", error(&hd));
+
+    let cookie = crate::web::cross_site_cookie("c", "v", 60);
+    let cookie = cookie.to_str().unwrap();
+    assert!(cookie.contains("SameSite=None; Secure"), "{cookie}");
+}

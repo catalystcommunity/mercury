@@ -110,7 +110,7 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ),
     (
         "linkkeys.rp_fingerprints",
-        "Comma-separated SHA-256 fingerprints of the RP TLS key",
+        "Comma-separated SHA-256 fingerprints of the RP domain signing keys (the fp= values in DNS)",
     ),
     ("linkkeys.rp_domain", "RP domain (the assertion audience)"),
     (

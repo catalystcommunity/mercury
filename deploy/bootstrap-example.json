@@ -2,7 +2,7 @@
   "settings": {
     "public_url": "https://mercury.example.org",
     "linkkeys.rp_address": "linkkeys.linkkeys.svc.cluster.local:4987",
-    "linkkeys.rp_fingerprints": "<sha256 hex of the RP TLS key>",
+    "linkkeys.rp_fingerprints": "<fp= values of the _linkkeys DNS record of the RP domain, comma-separated>",
     "linkkeys.rp_domain": "example.org",
     "linkkeys.application_id": "mercury",
     "linkkeys.allowed_domains": "",

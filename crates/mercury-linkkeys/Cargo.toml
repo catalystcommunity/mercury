@@ -1,6 +1,6 @@
 [package]
 name = "mercury-linkkeys"
-description = "LinkKeys regular-RP login client (CSIL-RPC over pinned TLS)"
+description = "LinkKeys regular-RP login client (CSIL-RPC over TLS with channel binding)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,12 +8,16 @@ license.workspace = true
 [dependencies]
 liblinkkeys.workspace = true
 linkkeys-rpc-client.workspace = true
-csilgen-transport.workspace = true
-rustls.workspace = true
 hickory-resolver.workspace = true
 tokio.workspace = true
 time.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# The fake RP server in the tests. Only the types are used: LinkKeys
+# selects the crypto provider.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+csilgen-transport.workspace = true
 
 [lints]
 workspace = true

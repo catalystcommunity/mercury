@@ -68,6 +68,15 @@ The consent screen shows the display name. Put the API key in
 bootstrap settings `linkkeys.rp_address`, `linkkeys.rp_fingerprints`, and
 `linkkeys.rp_domain`.
 
+`linkkeys.rp_fingerprints` has the `fp=` values of the DNS record
+`_linkkeys.<RP domain>`, with commas between them. When the RP domain
+changes its keys, update this setting before the RP server uses the new
+keys. If you do not, sign-in stops. During a change, put the old and the new
+values in the setting.
+
+The RP server must be a LinkKeys release with post-quantum keys (0.17.0
+or later). An older server does not answer `Handshake/bind`.
+
 ### GitHub
 
 - Organization webhook: payload URL `<public_url>/hooks/github`, content
